@@ -90,7 +90,7 @@ def format_for_twilio(phone: Optional[str], default_country_code: str = "+91") -
 
 def mask_phone(phone: Optional[str]) -> str:
     """
-    Mask phone number for safe logging without exposing personal data (e.g., '+91XXXXXX7040').
+    Mask phone number for safe logging without exposing personal data (e.g., '+91XXXXXX0661').
     """
     if not phone:
         return "[UNCONFIGURED]"

@@ -11,6 +11,8 @@ import datetime
 import math
 import os
 import base64
+import json
+import numpy as np
 
 import database
 from database import (
@@ -26,11 +28,25 @@ from translations import TRANSLATIONS
 from translator_service import _t as translator_service_t, translate_text, SUPPORTED_LANGUAGES, LANGUAGE_CONFIG, get_lang_code, render_translator_bridge
 from connectivity import is_online
 from lm_studio_client import LMStudioClient
-from ai_service import AIService
+from gemini_client import GeminiChatClient
+from ai_service import AIService, SUPPORTED_CHAT_LANGUAGES
 from voice_service import VoiceService
 from tts_service import TTSService
 from escalation_service import EscalationService
 import hashlib
+import html
+from prescription_service import (
+    SUPPORTED_PRESCRIPTION_EXTENSIONS,
+    UNABLE_TO_IDENTIFY_MSG,
+    analyze_prescription,
+    compute_file_hash,
+    compute_end_date,
+)
+from hospital_discovery_service import (
+    DEFAULT_SEARCH_RADIUS_KM,
+    discover_nearby_hospitals,
+    geocode_manual_location,
+)
 
 try:
     from sih_extensions.ui import render_sih_page
@@ -94,7 +110,6 @@ def process_offline_sync():
     st.session_state['_sync_done'] = True
     if is_online():
         from database import get_pending_sync_records, delete_sync_record, save_daily_log
-        import json
         
         pending = get_pending_sync_records()
         if pending:
@@ -168,6 +183,8 @@ def init_session_state():
         st.session_state['mother_page'] = "Dashboard Overview"
     elif st.session_state.get('mother_page') == "AI Food Planner":
         st.session_state['mother_page'] = "Food & Nutrition"
+    elif st.session_state.get('mother_page') == "Voice Input (Symptoms)":
+        st.session_state['mother_page'] = "Check Symptoms"
     if 'language' not in st.session_state:
         st.session_state['language'] = "English"
     if 'transcription' not in st.session_state:
@@ -1101,7 +1118,6 @@ def render_offline_sms_button(mother_id):
         </div>
         <div id="status_{uid}" style="display: none; margin-top: 10px; padding: 10px 14px; border-radius: 8px; font-size: 0.84rem; font-weight: 600; line-height: 1.4;"></div>
     </div>
-    
     <script>
     if (typeof window.launchWhatsAppSOS === 'undefined') {{
         window.launchWhatsAppSOS = function(event, uid, desktopUrl, webUrl, isValidPhone) {{
@@ -1287,9 +1303,11 @@ def send_sms_alert(mother_id):
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
     message = f"ALERT: High Risk Pregnancy | ID:{mother_id} | Name:{name} | {loc_part} | Immediate visit required."
     
-    api_key = os.environ.get("FAST2SMS_API_KEY", "")
+    from phone_utils import clean_phone_number
+    api_key = (os.environ.get("FAST2SMS_API_KEY", "") or getattr(config, "FAST2SMS_API_KEY", "")).strip()
     # Using the updated number requested by the user
     asha_phone = os.environ.get("ASHA_WORKER_PHONE", "7075287040")
+    fast2sms_number = clean_phone_number(asha_phone) or asha_phone
     
     if not asha_phone:
         api_status = "Failed: No ASHA mapped to village"
@@ -1310,7 +1328,7 @@ def send_sms_alert(mother_id):
         "message": message,
         "language": "english",
         "route": "q",
-        "numbers": asha_phone
+        "numbers": fast2sms_number
     }
     headers = {
         'cache-control': "no-cache"
@@ -1876,7 +1894,6 @@ def mother_dashboard():
             "Check Symptoms": ("🩺 Check Symptoms", "🩺"),
             "My Health": ("📅 My Health", "📅"),
             "Health Reminders": ("🔔 Reminders", "🔔"),
-            "Voice Input (Symptoms)": (_t("nav_voice"), "🎤"),
             "Food & Nutrition": (_t("nav_food") + " & AI Planner", "🍎"),
             "Mood Tracker": (_t("nav_mood"), "😊"),
             "Live Location & Map": (_t("nav_map"), "📍"),
@@ -2814,229 +2831,6 @@ def mother_dashboard():
             else:
                 st.markdown("<p style='color: #059669; font-weight: 600; font-size: 0.9rem;'>✓ No high-risk emergency escalations on record. All vitals historically normal.</p>", unsafe_allow_html=True)
 
-    elif page == "Voice Input (Symptoms)":
-        st.title(_t("voice_input_title"))
-        st.markdown(_t("voice_desc"))
-        
-        # Initialize AI & TTS services
-        lm_client = LMStudioClient(
-            base_url=st.session_state.get('lm_studio_url', config.LM_STUDIO_BASE_URL),
-            chat_endpoint=st.session_state.get('lm_studio_chat_endpoint', getattr(config, 'LM_STUDIO_CHAT_ENDPOINT', None)),
-            default_model=st.session_state.get('lm_studio_model', config.LM_STUDIO_MODEL)
-        )
-        ai_svc = AIService(client=lm_client)
-        tts_svc = TTSService()
-
-        st.markdown("<div class='health-card' style='text-align: center; padding: 2rem;'>", unsafe_allow_html=True)
-        audio_data = st.audio_input(_t("audio_input_label"))
-        st.markdown("</div>", unsafe_allow_html=True)
-        
-        if audio_data is not None:
-            # Extract raw audio bytes to compute unique SHA-256 fingerprint
-            try:
-                audio_bytes = audio_data.getvalue()
-            except Exception:
-                try:
-                    audio_bytes = audio_data.read()
-                except Exception:
-                    audio_bytes = b""
-            
-            audio_hash = hashlib.sha256(audio_bytes).hexdigest() if audio_bytes else None
-
-            # Process automatically when new audio is recorded
-            if audio_hash and audio_hash != st.session_state.get('last_processed_audio_hash'):
-                with st.spinner(_t("processing_audio")):
-                    vs = VoiceService()
-                    active_app_lang = st.session_state.get('language', 'English')
-                    res = vs.transcribe_audio_data(audio_data, language_name=active_app_lang)
-                    
-                    if res["status"] == "success":
-                        recognized_text = res["text"].strip()
-                        st.session_state['transcription'] = recognized_text
-                        st.session_state['last_processed_audio_hash'] = audio_hash
-                        
-                        # Detect true language from transcription script or fallback to active app language
-                        detected_lang = ai_svc.detect_language(recognized_text, default_lang=active_app_lang)
-                        st.session_state['voice_detected_lang'] = detected_lang
-                        
-                        # 1. Deterministic Clinical Risk & Symptom Assessment Pipeline
-                        ai_result = calculate_risk_from_text(recognized_text, mood="normal", nutrition="good")
-                        extracted_symptoms = ai_result.get('extracted_symptoms', [])
-                        mother_id = st.session_state.get('unique_id', 'Unknown')
-                        mother_name = st.session_state.get('mother_name', '')
-                        
-                        # Database logging & alerts
-                        try:
-                            save_daily_log(mother_id, extracted_symptoms, "normal", "good", ai_result['risk_score'], ai_result['risk_level'], ai_result['timestamp'])
-                            if ai_result['escalation']:
-                                create_alert(mother_id, ai_result['risk_level'], ai_result['timestamp'])
-                        except Exception:
-                            pass
-                        
-                        st.session_state['voice_risk_result'] = {
-                            "score": ai_result['risk_score'],
-                            "level": ai_result['risk_level'],
-                            "recommendation": ai_result['recommendation'],
-                            "escalation": ai_result['escalation'],
-                            "is_emergency": ai_result.get('is_emergency', False),
-                            "extracted_symptoms": extracted_symptoms,
-                            "offline": not is_online(),
-                            "mother_id": mother_id
-                        }
-                        
-                        # 2. ASHA Worker Safety Escalation Pipeline (Deduplicated, deterministic)
-                        try:
-                            escalation_svc = EscalationService()
-                            escalation_res = escalation_svc.escalate(
-                                mother_id=mother_id,
-                                risk_result=ai_result,
-                                event_id=f"{mother_id}_{audio_hash}",
-                                user_context={"mother_name": mother_name, "risk_level": ai_result['risk_level']},
-                                language=detected_lang
-                            )
-                            st.session_state['voice_escalation_res'] = escalation_res
-                        except Exception:
-                            pass
-
-                        # 3. Conversational AI Pipeline (Same-Language Response)
-                        try:
-                            user_ctx = {
-                                "risk_level": ai_result.get('risk_level', 'Normal'),
-                                "mother_name": mother_name
-                            }
-                            ai_response = ai_svc.process_message(
-                                prompt=recognized_text,
-                                chat_history=[],
-                                user_context=user_ctx,
-                                language_name=detected_lang,
-                                custom_model=st.session_state.get('lm_studio_model')
-                            )
-                            st.session_state['voice_ai_response'] = ai_response
-                            st.session_state['voice_ai_status'] = "success"
-
-                            # 4. Automatic TTS Voice Output Synthesis (Same language)
-                            try:
-                                audio_bytes = tts_svc.synthesize(ai_response.get("response", ""), language_name=detected_lang)
-                                st.session_state['voice_ai_audio_bytes'] = audio_bytes
-                            except Exception:
-                                st.session_state['voice_ai_audio_bytes'] = None
-
-                        except Exception as e:
-                            st.session_state['voice_ai_response'] = {
-                                "response": f"AI Processing Error: {str(e)}",
-                                "source": "error",
-                                "is_emergency": False,
-                                "server_online": False,
-                                "diagnostic": str(e)
-                            }
-                            st.session_state['voice_ai_status'] = "error"
-                            st.session_state['voice_ai_audio_bytes'] = None
-                            
-                        st.rerun()
-                    elif res["status"] == "not_understood":
-                        st.warning(f"⚠️ {res['message']}")
-                        st.session_state['transcription'] = ""
-                        st.session_state['last_processed_audio_hash'] = audio_hash
-                    else:
-                        st.error(f"❌ {res['message']}")
-                        st.session_state['transcription'] = _t("err_audio_fail")
-                        st.session_state['last_processed_audio_hash'] = audio_hash
-        else:
-            if st.session_state.get('last_processed_audio_hash'):
-                st.session_state['transcription'] = ""
-                st.session_state['last_processed_audio_hash'] = None
-                st.session_state['voice_ai_response'] = None
-                st.session_state['voice_risk_result'] = None
-                st.session_state['voice_ai_audio_bytes'] = None
-                
-        transcribed_text = st.text_area(_t("transcription_label"), st.session_state['transcription'], height=100)
-
-
-        # ---------------- AUTOMATIC VOICE STATUS & TTS PLAYBACK ----------------
-        if st.session_state.get('voice_ai_response'):
-            ai_resp = st.session_state['voice_ai_response']
-            is_emergency = ai_resp.get("is_emergency", False) or st.session_state.get('voice_risk_result', {}).get('is_emergency', False)
-            
-            st.markdown("<br>", unsafe_allow_html=True)
-            
-            # Urgent medical emergency safety banner if triggered
-            if is_emergency:
-                st.markdown("""
-                <div style="background: #ffebee; border: 2px solid #ef5350; color: #b71c1c; padding: 18px 22px; border-radius: 12px; margin-bottom: 20px;">
-                    <h3 style="margin: 0 0 6px 0; color: #b71c1c; display: flex; align-items: center; gap: 8px;">🚨 Emergency Assistance Triggered</h3>
-                    <p style="margin: 0; font-size: 1.05rem; line-height: 1.5;">Immediate emergency care guidance active. Contacting <strong>108 Ambulance</strong> and your local ASHA worker immediately.</p>
-                </div>
-                """, unsafe_allow_html=True)
-
-            # Essential Clean Visual Status Indicator
-            detected_lang_label = st.session_state.get('voice_detected_lang', st.session_state.get('language', 'English'))
-            st.markdown(f"""
-            <div style="background: white; border: 1px solid #e2e8f0; border-left: 5px solid #0284c7; border-radius: 10px; padding: 16px 20px; margin-bottom: 15px; box-shadow: 0 2px 8px rgba(0,0,0,0.04); display: flex; align-items: center; gap: 12px;">
-                <span style="font-size: 1.6rem;">🔊</span>
-                <div>
-                    <strong style="color: #0f172a; font-size: 1rem;">AI Voice Guidance ({detected_lang_label})</strong>
-                    <p style="color: #64748b; font-size: 0.88rem; margin: 2px 0 0 0;">Spoken response active</p>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-            # Automatic audio playback (No manual listen button required)
-            if st.session_state.get('voice_ai_audio_bytes'):
-                st.audio(st.session_state['voice_ai_audio_bytes'], format="audio/mp3", autoplay=True)
-
-
-        # ---------------- CLINICAL RISK ASSESSMENT ----------------
-        if st.session_state.get('voice_risk_result'):
-            risk_res = st.session_state['voice_risk_result']
-            st.markdown("<br>", unsafe_allow_html=True)
-            st.markdown("### 🩺 Clinical Risk & Symptom Assessment")
-            
-            if risk_res.get('escalation') or risk_res.get('level') == "High" or risk_res.get('is_emergency'):
-                st.error(f"🚨 {_t('current_risk')}: HIGH RISK (Risk Score: {risk_res['score']}). {risk_res['recommendation']}")
-                if risk_res.get('offline'):
-                    from app import render_offline_sms_button
-                    render_offline_sms_button(risk_res.get('mother_id', 'Unknown'))
-            elif risk_res.get('level') == "Medium":
-                st.warning(f"⚠️ {_t('current_risk')}: MEDIUM RISK (Risk Score: {risk_res['score']}). {risk_res['recommendation']}")
-            else:
-                st.success(f"{_t('success_analyzed_voice')} Risk Score: {risk_res['score']} ({risk_res['level']} Risk). {risk_res['recommendation']}")
-
-            # Telephony Escalation Status Indicators
-            if st.session_state.get('voice_escalation_res'):
-                esc_res = st.session_state['voice_escalation_res']
-                sms_stat = esc_res.get("sms_status")
-                call_stat = esc_res.get("call_status")
-                
-                status_pills = []
-                if sms_stat:
-                    if sms_stat.get("success"):
-                        if sms_stat.get("trial_mode"):
-                            status_pills.append("📱 **Twilio Trial SMS Alert Sent**")
-                        else:
-                            status_pills.append("📱 **Emergency SMS Sent**")
-                    else:
-                        err_text = sms_stat.get("error", "Failed")
-                        if "trial" in str(err_text).lower():
-                            status_pills.append(f"⚠️ **Twilio Trial Restriction** ({sms_stat.get('status')})")
-                        else:
-                            status_pills.append("⚠️ **SMS Alert Failed**")
-                
-                if call_stat:
-                    if call_stat.get("success"):
-                        if call_stat.get("trial_mode"):
-                            status_pills.append("📞 **Twilio Trial Emergency Call Initiated**")
-                        else:
-                            status_pills.append("📞 **Emergency Call Initiated**")
-                    else:
-                        err_text = call_stat.get("error", "Failed")
-                        if "trial" in str(err_text).lower():
-                            status_pills.append(f"⚠️ **Twilio Trial Restriction** ({call_stat.get('status')})")
-                        else:
-                            status_pills.append("⚠️ **Emergency Call Failed**")
-                
-                if status_pills:
-                    st.caption(" • ".join(status_pills))
-
     elif page in ["Food & Nutrition", "AI Food Planner"]:
         st.markdown(f"""
             <div style="margin-bottom: 1.2rem;">
@@ -3109,154 +2903,116 @@ def mother_dashboard():
             </style>
         """, unsafe_allow_html=True)
 
-        tab_planner, tab_tracker = st.tabs(["🥗 AI Personalized Meal Planner", "💧 Daily Hydration & Meal Tracker"])
+        # -------------------------------------------------------------
+        # AI PERSONALIZED MEAL PLANNER
+        # -------------------------------------------------------------
+        st.markdown("""
+            <div style="background: #fdf2f8; border: 1.5px solid #fbcfe8; border-left: 6px solid #db2777; padding: 12px 18px; border-radius: 12px; margin-bottom: 16px;">
+                <div style="display: flex; align-items: center; gap: 8px;">
+                    <span style="font-size: 1.3rem;">✨</span>
+                    <span style="color: #9d174d; font-weight: 700; font-size: 0.92rem;">
+                        AI Nutritionist Schedule: Balanced meals optimized for maternal energy, fetal growth, and gestational wellness.
+                    </span>
+                </div>
+            </div>
+        """, unsafe_allow_html=True)
+
+        with st.container():
+            st.markdown("<div class='planner-controls'>", unsafe_allow_html=True)
+            col_diet, col_day = st.columns(2)
+            with col_diet:
+                diet_type = st.radio(_t("diet_pref_label"), [_t("veg"), _t("non_veg")], horizontal=True)
+                diet_key = "Vegetarian" if diet_type == _t("veg") else "Non-Vegetarian"
+            with col_day:
+                days_map = {
+                    _t("day_monday"): "Monday",
+                    _t("day_tuesday"): "Tuesday",
+                    _t("day_wednesday"): "Wednesday",
+                    _t("day_thursday"): "Thursday",
+                    _t("day_friday"): "Friday",
+                    _t("day_saturday"): "Saturday",
+                    _t("day_sunday"): "Sunday"
+                }
+                selected_day_t = st.selectbox(_t("day_select_label"), list(days_map.keys()))
+                selected_day = days_map[selected_day_t]
+            st.markdown("</div>", unsafe_allow_html=True)
+
+        # Unified meal plan data
+        meal_plans = {
+            "Monday": {"Vegetarian": ("meal_oatmeal_almonds", "meal_dal_roti_spinach", "meal_khichdi_veg"), "Non-Vegetarian": ("meal_boiled_eggs_toast", "meal_chicken_curry_rice", "meal_light_soup_salad")},
+            "Tuesday": {"Vegetarian": ("meal_poha_peanut", "meal_rajma_rice", "meal_paneer_sabzi_roti"), "Non-Vegetarian": ("meal_omelette_roti", "meal_fish_curry_quinoa", "meal_grilled_chicken_salad")},
+            "Wednesday": {"Vegetarian": ("meal_idli_sambar", "meal_chana_masala_roti", "meal_veg_pulao_raita"), "Non-Vegetarian": ("meal_egg_bhurji", "meal_mutton_stew", "meal_chicken_clear_soup")},
+            "Thursday": {"Vegetarian": ("meal_upma_veggies", "meal_kadhi_pakora_rice", "meal_dalia"), "Non-Vegetarian": ("meal_boiled_eggs_fruits", "meal_egg_curry_rice", "meal_grilled_fish")},
+            "Friday": {"Vegetarian": ("meal_besan_chilla", "meal_aloo_gobi_roti", "meal_lentil_soup"), "Non-Vegetarian": ("meal_chicken_sausages", "meal_chicken_biryani", "meal_mutton_soup")},
+            "Saturday": {"Vegetarian": ("meal_stuffed_paratha", "meal_mushroom_curry", "meal_veg_stew"), "Non-Vegetarian": ("meal_scrambled_eggs", "meal_fish_fry", "meal_chicken_salad")},
+            "Sunday": {"Vegetarian": ("meal_smoothie_bowl", "meal_paneer_biryani", "meal_tomato_soup"), "Non-Vegetarian": ("meal_egg_sandwich", "meal_sunday_chicken", "meal_chicken_clear_soup")}
+        }
         
-        # -------------------------------------------------------------
-        # TAB 1: AI PERSONALIZED MEAL PLANNER
-        # -------------------------------------------------------------
-        with tab_planner:
-            st.markdown("""
-                <div style="background: #fdf2f8; border: 1.5px solid #fbcfe8; border-left: 6px solid #db2777; padding: 12px 18px; border-radius: 12px; margin-bottom: 16px;">
-                    <div style="display: flex; align-items: center; gap: 8px;">
-                        <span style="font-size: 1.3rem;">✨</span>
-                        <span style="color: #9d174d; font-weight: 700; font-size: 0.92rem;">
-                            AI Nutritionist Schedule: Balanced meals optimized for maternal energy, fetal growth, and gestational wellness.
-                        </span>
+        m_key, a_key, e_key = meal_plans[selected_day][diet_key]
+        
+        col_m, col_a, col_e = st.columns(3)
+        
+        with col_m:
+            st.markdown(f"""
+                <div class='meal-card meal-morning'>
+                    <div class='meal-header'>🌅 {_t('morning_routine')}</div>
+                    <div class='meal-list'>
+                        <div class='meal-item'>💧 {_t('warm_water')}</div>
+                        <div class='meal-item'>🥣 <b>{_t(m_key)}</b></div>
+                        <div class='meal-item'>💊 {_t('prenatal_vits')}</div>
+                    </div>
+                </div>
+            """, unsafe_allow_html=True)
+            
+        with col_a:
+            st.markdown(f"""
+                <div class='meal-card meal-afternoon'>
+                    <div class='meal-header'>☀️ {_t('afternoon_lunch')}</div>
+                    <div class='meal-list'>
+                        <div class='meal-item'>🥗 <b>{_t(a_key)}</b></div>
+                        <div class='meal-item'>🥬 {_t('fresh_greens')}</div>
+                        <div class='meal-item'>🥣 {_t('curd')}</div>
+                    </div>
+                </div>
+            """, unsafe_allow_html=True)
+            
+        with col_e:
+            st.markdown(f"""
+                <div class='meal-card meal-night'>
+                    <div class='meal-header'>🌙 {_t('night_dinner')}</div>
+                    <div class='meal-list'>
+                        <div class='meal-item'>🍲 <b>{_t(e_key)}</b></div>
+                        <div class='meal-item'>🍞 {_t('easy_digest')}</div>
+                        <div class='meal-item'>🥛 {_t('warm_milk')}</div>
                     </div>
                 </div>
             """, unsafe_allow_html=True)
 
-            with st.container():
-                st.markdown("<div class='planner-controls'>", unsafe_allow_html=True)
-                col_diet, col_day = st.columns(2)
-                with col_diet:
-                    diet_type = st.radio(_t("diet_pref_label"), [_t("veg"), _t("non_veg")], horizontal=True)
-                    diet_key = "Vegetarian" if diet_type == _t("veg") else "Non-Vegetarian"
-                with col_day:
-                    days_map = {
-                        _t("day_monday"): "Monday",
-                        _t("day_tuesday"): "Tuesday",
-                        _t("day_wednesday"): "Wednesday",
-                        _t("day_thursday"): "Thursday",
-                        _t("day_friday"): "Friday",
-                        _t("day_saturday"): "Saturday",
-                        _t("day_sunday"): "Sunday"
-                    }
-                    selected_day_t = st.selectbox(_t("day_select_label"), list(days_map.keys()))
-                    selected_day = days_map[selected_day_t]
-                st.markdown("</div>", unsafe_allow_html=True)
-
-            # Unified meal plan data
-            meal_plans = {
-                "Monday": {"Vegetarian": ("meal_oatmeal_almonds", "meal_dal_roti_spinach", "meal_khichdi_veg"), "Non-Vegetarian": ("meal_boiled_eggs_toast", "meal_chicken_curry_rice", "meal_light_soup_salad")},
-                "Tuesday": {"Vegetarian": ("meal_poha_peanut", "meal_rajma_rice", "meal_paneer_sabzi_roti"), "Non-Vegetarian": ("meal_omelette_roti", "meal_fish_curry_quinoa", "meal_grilled_chicken_salad")},
-                "Wednesday": {"Vegetarian": ("meal_idli_sambar", "meal_chana_masala_roti", "meal_veg_pulao_raita"), "Non-Vegetarian": ("meal_egg_bhurji", "meal_mutton_stew", "meal_chicken_clear_soup")},
-                "Thursday": {"Vegetarian": ("meal_upma_veggies", "meal_kadhi_pakora_rice", "meal_dalia"), "Non-Vegetarian": ("meal_boiled_eggs_fruits", "meal_egg_curry_rice", "meal_grilled_fish")},
-                "Friday": {"Vegetarian": ("meal_besan_chilla", "meal_aloo_gobi_roti", "meal_lentil_soup"), "Non-Vegetarian": ("meal_chicken_sausages", "meal_chicken_biryani", "meal_mutton_soup")},
-                "Saturday": {"Vegetarian": ("meal_stuffed_paratha", "meal_mushroom_curry", "meal_veg_stew"), "Non-Vegetarian": ("meal_scrambled_eggs", "meal_fish_fry", "meal_chicken_salad")},
-                "Sunday": {"Vegetarian": ("meal_smoothie_bowl", "meal_paneer_biryani", "meal_tomato_soup"), "Non-Vegetarian": ("meal_egg_sandwich", "meal_sunday_chicken", "meal_chicken_clear_soup")}
-            }
-            
-            m_key, a_key, e_key = meal_plans[selected_day][diet_key]
-            
-            col_m, col_a, col_e = st.columns(3)
-            
-            with col_m:
-                st.markdown(f"""
-                    <div class='meal-card meal-morning'>
-                        <div class='meal-header'>🌅 {_t('morning_routine')}</div>
-                        <div class='meal-list'>
-                            <div class='meal-item'>💧 {_t('warm_water')}</div>
-                            <div class='meal-item'>🥣 <b>{_t(m_key)}</b></div>
-                            <div class='meal-item'>💊 {_t('prenatal_vits')}</div>
-                        </div>
+        st.markdown("<div style='margin-top: 14px;'></div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown("""
+                <div style="font-weight: 800; color: #0f172a; font-size: 1.05rem; margin-bottom: 8px;">
+                    🥬 Maternal Essential Nutrients & Superfoods
+                </div>
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;">
+                    <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 12px;">
+                        <div style="color: #166534; font-weight: 700; font-size: 0.9rem;">🥦 Iron & Folate</div>
+                        <div style="color: #15803d; font-size: 0.82rem; margin-top: 2px;">Palak (Spinach), Methi, Lentils, Jaggery, Beetroot for hemoglobin support.</div>
                     </div>
-                """, unsafe_allow_html=True)
-                
-            with col_a:
-                st.markdown(f"""
-                    <div class='meal-card meal-afternoon'>
-                        <div class='meal-header'>☀️ {_t('afternoon_lunch')}</div>
-                        <div class='meal-list'>
-                            <div class='meal-item'>🥗 <b>{_t(a_key)}</b></div>
-                            <div class='meal-item'>🥬 {_t('fresh_greens')}</div>
-                            <div class='meal-item'>🥣 {_t('curd')}</div>
-                        </div>
+                    <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 12px;">
+                        <div style="color: #1e40af; font-weight: 700; font-size: 0.9rem;">🥛 Calcium & Vitamin D</div>
+                        <div style="color: #1d4ed8; font-size: 0.82rem; margin-top: 2px;">Curd, Milk, Paneer, Ragi, Sesame seeds for fetal skeletal development.</div>
                     </div>
-                """, unsafe_allow_html=True)
-                
-            with col_e:
-                st.markdown(f"""
-                    <div class='meal-card meal-night'>
-                        <div class='meal-header'>🌙 {_t('night_dinner')}</div>
-                        <div class='meal-list'>
-                            <div class='meal-item'>🍲 <b>{_t(e_key)}</b></div>
-                            <div class='meal-item'>🍞 {_t('easy_digest')}</div>
-                            <div class='meal-item'>🥛 {_t('warm_milk')}</div>
-                        </div>
+                    <div style="background: #fefce8; border: 1px solid #fef08a; border-radius: 10px; padding: 12px;">
+                        <div style="color: #854d0e; font-weight: 700; font-size: 0.9rem;">🥚 Protein & Energy</div>
+                        <div style="color: #a16207; font-size: 0.82rem; margin-top: 2px;">Boiled eggs, Dal, Sprouts, Peanuts, Almonds, Chana for maternal tissue repair.</div>
                     </div>
-                """, unsafe_allow_html=True)
-
-            st.markdown("<div style='margin-top: 14px;'></div>", unsafe_allow_html=True)
-            with st.container(border=True):
-                st.markdown("""
-                    <div style="font-weight: 800; color: #0f172a; font-size: 1.05rem; margin-bottom: 8px;">
-                        🥬 Maternal Essential Nutrients & Superfoods
+                    <div style="background: #fdf2f8; border: 1px solid #fbcfe8; border-radius: 10px; padding: 12px;">
+                        <div style="color: #9d174d; font-weight: 700; font-size: 0.9rem;">🌾 Dietary Fiber</div>
+                        <div style="color: #be185d; font-size: 0.82rem; margin-top: 2px;">Oats, Whole wheat, Fresh fruits (apples, oranges) to relieve digestion issues.</div>
                     </div>
-                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px;">
-                        <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 10px; padding: 12px;">
-                            <div style="color: #166534; font-weight: 700; font-size: 0.9rem;">🥦 Iron & Folate</div>
-                            <div style="color: #15803d; font-size: 0.82rem; margin-top: 2px;">Palak (Spinach), Methi, Lentils, Jaggery, Beetroot for hemoglobin support.</div>
-                        </div>
-                        <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 12px;">
-                            <div style="color: #1e40af; font-weight: 700; font-size: 0.9rem;">🥛 Calcium & Vitamin D</div>
-                            <div style="color: #1d4ed8; font-size: 0.82rem; margin-top: 2px;">Curd, Milk, Paneer, Ragi, Sesame seeds for fetal skeletal development.</div>
-                        </div>
-                        <div style="background: #fefce8; border: 1px solid #fef08a; border-radius: 10px; padding: 12px;">
-                            <div style="color: #854d0e; font-weight: 700; font-size: 0.9rem;">🥚 Protein & Energy</div>
-                            <div style="color: #a16207; font-size: 0.82rem; margin-top: 2px;">Boiled eggs, Dal, Sprouts, Peanuts, Almonds, Chana for maternal tissue repair.</div>
-                        </div>
-                        <div style="background: #fdf2f8; border: 1px solid #fbcfe8; border-radius: 10px; padding: 12px;">
-                            <div style="color: #9d174d; font-weight: 700; font-size: 0.9rem;">🌾 Dietary Fiber</div>
-                            <div style="color: #be185d; font-size: 0.82rem; margin-top: 2px;">Oats, Whole wheat, Fresh fruits (apples, oranges) to relieve digestion issues.</div>
-                        </div>
-                    </div>
-                """, unsafe_allow_html=True)
-
-        # -------------------------------------------------------------
-        # TAB 2: DAILY HYDRATION & MEAL TRACKER
-        # -------------------------------------------------------------
-        with tab_tracker:
-            st.warning(_t("nutri_reminder"))
-            
-            with st.form("food_log"):
-                st.subheader(_t("water_intake_sub"))
-                water_glasses = st.slider(_t("water_slider_label"), 0, 15, 8, help="Aim for at least 8 to 10 glasses (2.5 - 3 Liters) daily.")
-                
-                if water_glasses < 5:
-                    st.markdown("<p style='color: #dc2626; font-size: 0.85rem; font-weight: 700;'>⚠️ Low hydration level. Drink more clean boiled/filtered water throughout the day.</p>", unsafe_allow_html=True)
-                elif water_glasses >= 8:
-                    st.markdown("<p style='color: #16a34a; font-size: 0.85rem; font-weight: 700;'>✅ Excellent hydration! Maintains amniotic fluid and circulation.</p>", unsafe_allow_html=True)
-                
-                st.subheader(_t("food_intake_sub"))
-                meal_notes = st.text_area(_t("food_intake_sub"), placeholder=_t("food_placeholder"))
-                
-                if st.form_submit_button(_t("btn_save_nutri"), type="primary"):
-                    if is_online():
-                        if water_glasses < 5:
-                            st.error(_t("err_low_water").format(water_glasses))
-                        else:
-                            st.success(_t("success_nutri").format(water_glasses))
-                    else:
-                        mother_id = st.session_state.get('unique_id', 'Unknown')
-                        import json
-                        payload = {"water": water_glasses, "meals": meal_notes, "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-                        from database import save_offline_record
-                        save_offline_record(mother_id, "nutrition", json.dumps(payload))
-                        if water_glasses < 5:
-                            st.error(_t("err_low_water").format(water_glasses))
-                        else:
-                            st.success(_t("success_nutri").format(water_glasses))
+                </div>
+            """, unsafe_allow_html=True)
 
     elif page == "Health Reminders":
         st.markdown(f"<h1 style='color: #0f172a; font-family: Outfit, sans-serif; font-size: 2.3rem; font-weight: 800; margin-bottom: 0.3rem;'>{_t('reminders_main_title')}</h1>", unsafe_allow_html=True)
@@ -3344,68 +3100,389 @@ def mother_dashboard():
         rem_tab_followups, rem_tab_appointments = st.tabs(["🔔 Follow-ups (Daily Medicine & Habits)", "📅 Appointments (ANC & Clinic Schedule)"])
 
         with rem_tab_followups:
-            # 1. Daily Medicine & Habits
+            # 1. Dynamic Doctor Prescription Medicine Reminders (Zero Hardcoded Prescriptions)
             st.markdown(f"<h3 style='color: #0f172a; font-family: Outfit, sans-serif; font-weight: 800; margin-top: 1rem; border-bottom: 2px solid #f1f5f9; padding-bottom: 10px;'>💊 {_t('daily_reminders_title')}</h3>", unsafe_allow_html=True)
-            
-            # Medicine Grid
-            m_col1, m_col2 = st.columns(2)
-            
-            with m_col1:
-                st.markdown(f"""
-                    <div class='rem-card grad-iron'>
-                        <div>
-                            <div class='rem-icon'>💊</div>
-                            <div class='rem-title'>{_t('rem_iron')}</div>
-                            <div class='rem-desc'>{_t('rem_iron_desc')}</div>
-                        </div>
-                    </div>
-                """, unsafe_allow_html=True)
-                ic1, ic2 = st.columns(2)
-                with ic1:
-                    if st.button(f"✅ {_t('btn_taken')}", key="p_iron_taken", use_container_width=True):
-                        st.toast(_t('rem_completed_msg'), icon="🎉")
-                with ic2:
-                    if st.button(f"⏰ {_t('btn_remind')}", key="p_iron_rem", use_container_width=True):
-                        st.info("Reminder set for +1 hour.")
 
-                st.markdown(f"""
-                    <div class='rem-card grad-folic'>
-                        <div>
-                            <div class='rem-icon'>🧬</div>
-                            <div class='rem-title'>{_t('rem_folic')}</div>
-                            <div class='rem-desc'>{_t('rem_folic_desc')}</div>
-                        </div>
-                    </div>
-                """, unsafe_allow_html=True)
-                if st.button(f"✅ {_t('btn_taken')}", key="p_folic_taken", use_container_width=True):
-                    st.toast(_t('rem_completed_msg'), icon="🎉")
+            patient_id = str(st.session_state.get('unique_id', '') or '').strip()
+            if not patient_id:
+                st.warning("Please log in as a registered mother to upload prescriptions and view your personal medicine reminders.")
+            else:
+                patient_reminders = database.get_patient_prescription_reminders(patient_id)
+                patient_prescriptions = database.get_patient_prescriptions_list(patient_id)
 
-            with m_col2:
-                st.markdown(f"""
-                    <div class='rem-card grad-calcium'>
-                        <div>
-                            <div class='rem-icon'>🦴</div>
-                            <div class='rem-title'>{_t('rem_calcium')}</div>
-                            <div class='rem-desc'>{_t('rem_calcium_desc')}</div>
-                        </div>
+                if not patient_reminders and not st.session_state.get('rx_draft'):
+                    st.html("""
+                    <div style="background:#f8fafc; border:2px dashed #cbd5e1; border-radius:16px; padding:24px; text-align:center; margin:10px 0 14px 0;">
+                        <div style="font-size:2rem; margin-bottom:6px;">📄</div>
+                        <div style="font-family:Outfit,sans-serif; font-size:1.1rem; font-weight:800; color:#0f172a;">No prescription uploaded yet.</div>
+                        <div style="color:#475569; font-size:0.9rem; margin-top:4px;">Upload or scan your doctor's prescription (PDF, JPG, JPEG, PNG) to create verified medicine reminders.</div>
                     </div>
-                """, unsafe_allow_html=True)
-                if st.button(f"✅ {_t('btn_taken')}", key="p_cal_taken", use_container_width=True):
-                    st.toast(_t('rem_completed_msg'), icon="🎉")
+                    """)
+                    if st.button("📤 Upload Prescription", key="rx_empty_upload_btn", type="primary"):
+                        st.session_state['rx_show_uploader'] = True
+                        st.rerun()
 
-                st.markdown(f"""
-                    <div class='rem-card grad-vit-d'>
-                        <div>
-                            <div class='rem-icon'>☀</div>
-                            <div class='rem-title'>{_t('rem_vit_d')}</div>
-                            <div class='rem-desc'>{_t('rem_vit_d_desc')}</div>
-                        </div>
-                    </div>
-                """, unsafe_allow_html=True)
-                if st.button(f"✅ {_t('btn_taken')}", key="p_vit_taken", use_container_width=True):
-                    st.toast(_t('rem_completed_msg'), icon="🎉")
+                # Upload / Scan Prescription Panel
+                expander_open = bool(st.session_state.get('rx_show_uploader', False) or not patient_reminders or st.session_state.get('rx_draft'))
+                with st.expander("📤 Upload or Scan Doctor Prescription", expanded=expander_open):
+                    rx_input_mode = st.radio(
+                        "Choose prescription input method",
+                        ["Upload Prescription (PDF, JPG, JPEG, PNG)", "Scan Prescription (Camera)"],
+                        horizontal=True,
+                        key="rx_input_mode",
+                    )
+                    if rx_input_mode.startswith("Upload"):
+                        uploaded_rx = st.file_uploader(
+                            "Upload Doctor Prescription",
+                            type=list(SUPPORTED_PRESCRIPTION_EXTENSIONS),
+                            key="rx_file_uploader",
+                            help="Supported formats: PDF, JPG, JPEG, PNG. Extracted text is shown for your verification before saving.",
+                        )
+                    else:
+                        uploaded_rx = st.camera_input(
+                            "Scan Prescription with Camera",
+                            key="rx_camera_input",
+                            help="Capture a clear, well-lit photo of your doctor's prescription.",
+                        )
 
-            # Other Habits
+                    if uploaded_rx is not None:
+                        try:
+                            rx_bytes = uploaded_rx.getvalue()
+                        except Exception:
+                            rx_bytes = uploaded_rx.read()
+                        rx_name = str(getattr(uploaded_rx, "name", "") or "scanned_prescription.jpg")
+                        rx_ext = os.path.splitext(rx_name)[1].lower().lstrip(".") or "jpg"
+                        rx_hash = compute_file_hash(rx_bytes)
+
+                        existing_rx = database.check_prescription_exists(patient_id, rx_hash)
+                        if existing_rx:
+                            st.warning(
+                                f"Duplicate prescription detected: '{existing_rx.get('file_name') or rx_name}' "
+                                f"was already uploaded on {existing_rx.get('created_at', 'earlier')}. "
+                                "Duplicate reminders were not created."
+                            )
+                            if st.session_state.get('rx_draft_hash') == rx_hash:
+                                st.session_state.pop('rx_draft', None)
+                                st.session_state.pop('rx_draft_hash', None)
+                        elif st.session_state.get('rx_draft_hash') != rx_hash:
+                            with st.spinner("Analyzing prescription image for medicines and dosage instructions..."):
+                                rx_res = analyze_prescription(rx_bytes, rx_name)
+                                st.session_state['rx_draft'] = {
+                                    "file_hash": rx_hash,
+                                    "file_name": rx_name,
+                                    "file_type": rx_ext,
+                                    "raw_file_bytes": rx_bytes,
+                                    "image_bytes": rx_res.get("preview_image_bytes") or (rx_bytes if rx_ext in ("jpg", "jpeg", "png") else None),
+                                    "ocr_status": rx_res.get("status", "empty"),
+                                    "provider": rx_res.get("provider", "none"),
+                                    "ocr_error": rx_res.get("error"),
+                                    "doctor_name": rx_res.get("doctor_name", ""),
+                                    "prescribed_date": rx_res.get("prescribed_date", ""),
+                                    "date_missing": bool(rx_res.get("date_missing", not rx_res.get("prescribed_date"))),
+                                    "medicines": list(rx_res.get("medicines") or []),
+                                    "attempt": 0,
+                                }
+                                st.session_state['rx_draft_hash'] = rx_hash
+
+                # Clean Verification & Editing Step (no raw OCR text dump)
+                rx_draft = st.session_state.get('rx_draft')
+                if rx_draft:
+                    d_hash = rx_draft["file_hash"]
+                    attempt = int(rx_draft.get("attempt", 0))
+                    if database.check_prescription_exists(patient_id, d_hash):
+                        st.info("This prescription has already been saved to your reminders.")
+                        st.session_state.pop('rx_draft', None)
+                        st.session_state.pop('rx_draft_hash', None)
+                    else:
+                        st.caption("⚕️ Automated extraction is not medically verified. Confirm every field against your original prescription before saving.")
+                        if rx_draft.get("ocr_status") not in ("ok", None) and rx_draft.get("ocr_error"):
+                            st.warning(rx_draft["ocr_error"])
+
+                        det_col1, det_col2 = st.columns([1, 1])
+                        with det_col1:
+                            if rx_draft.get("image_bytes"):
+                                st.image(rx_draft["image_bytes"], caption=f"Uploaded Prescription: {rx_draft['file_name']}", use_container_width=True)
+                            else:
+                                st.caption(f"Uploaded file: {rx_draft['file_name']} ({rx_draft['file_type'].upper()})")
+
+                        with det_col2:
+                            st.markdown("### Prescription Details")
+                            prov_labels = {
+                                "gemini_vision": "Gemini Vision AI",
+                                "openai_vision": "Vision Language Model",
+                                "lm_studio_vision": "Local Vision Model",
+                                "local_rapidocr": "Local Neural OCR + Image Enhancement",
+                                "none": "Manual Review",
+                            }
+                            prov_key = rx_draft.get("provider", "none")
+                            st.caption(f"Recognition Engine: {prov_labels.get(prov_key, prov_key)}")
+
+                            verified_doctor = st.text_input(
+                                "Doctor Name",
+                                value=rx_draft.get("doctor_name", ""),
+                                placeholder="Enter prescribing doctor's name if visible",
+                                key=f"rx_doc_{d_hash}_{attempt}",
+                            )
+                            verified_date = st.text_input(
+                                "Prescription Date (YYYY-MM-DD)",
+                                value=rx_draft.get("prescribed_date", ""),
+                                placeholder="Enter actual date from prescription (YYYY-MM-DD)",
+                                key=f"rx_date_{d_hash}_{attempt}",
+                            )
+                            if not str(verified_date or "").strip():
+                                st.warning("⚠️ Prescription date could not be identified. Please verify and enter the actual prescription date manually.")
+
+                        rx_draft["doctor_name"] = verified_doctor
+                        rx_draft["prescribed_date"] = verified_date
+
+                        st.markdown("### Prescribed Medicines")
+                        draft_meds = list(rx_draft.get("medicines") or [])
+                        edited_meds = []
+                        remove_idx = None
+
+                        if not draft_meds:
+                            st.info(
+                                "No medicines could be confidently identified from this prescription. "
+                                "Use 'Add Medicine' below to add medicines from your prescription, or 'Reprocess Prescription' to re-scan."
+                            )
+
+                        for m_idx, med in enumerate(draft_meds):
+                            uncertain = list(med.get("uncertain_fields") or [])
+                            conf_level = str(med.get("confidence") or "Low").title()
+                            if conf_level not in {"High", "Medium", "Low"}:
+                                conf_level = "Low"
+                            conf_colors = {
+                                "High": ("#dcfce7", "#166534"),
+                                "Medium": ("#fef3c7", "#92400e"),
+                                "Low": ("#fee2e2", "#991b1b"),
+                            }
+                            c_bg, c_fg = conf_colors[conf_level]
+
+                            with st.container(border=True):
+                                h_col, rem_col = st.columns([4, 1])
+                                with h_col:
+                                    title_txt = str(med.get("medicine_name") or "").strip() or f"Medicine #{m_idx + 1}"
+                                    st.html(
+                                        f"<div style='display:flex; align-items:center; gap:10px; flex-wrap:wrap;'>"
+                                        f"<span style='font-weight:700; font-size:1.05rem; color:#0f172a;'>💊 {html.escape(title_txt)}</span>"
+                                        f"<span style='background:{c_bg}; color:{c_fg}; padding:2px 10px; border-radius:999px; font-size:0.78rem; font-weight:700;'>Confidence: {html.escape(conf_level)}</span>"
+                                        f"</div>"
+                                    )
+                                with rem_col:
+                                    if st.button("🗑️ Remove Medicine", key=f"rx_rm_{d_hash}_{attempt}_{m_idx}", use_container_width=True):
+                                        remove_idx = m_idx
+
+                                if conf_level == "Low" or "medicine_name" in uncertain:
+                                    st.warning(f"⚠️ {UNABLE_TO_IDENTIFY_MSG}")
+                                elif uncertain:
+                                    st.warning(f"⚠️ Please verify unclear or missing fields: {', '.join(uncertain)}")
+
+                                r1c1, r1c2, r1c3 = st.columns(3)
+                                with r1c1:
+                                    m_name = st.text_input("Medicine Name", value=med.get("medicine_name", ""), key=f"rx_mn_{d_hash}_{attempt}_{m_idx}")
+                                with r1c2:
+                                    m_dosage = st.text_input("Dosage", value=med.get("dosage", ""), key=f"rx_md_{d_hash}_{attempt}_{m_idx}")
+                                with r1c3:
+                                    m_freq = st.text_input("Frequency", value=med.get("frequency", ""), key=f"rx_mf_{d_hash}_{attempt}_{m_idx}")
+
+                                r2c1, r2c2, r2c3 = st.columns(3)
+                                with r2c1:
+                                    m_dur = st.text_input("Duration", value=med.get("duration", ""), key=f"rx_mdu_{d_hash}_{attempt}_{m_idx}")
+                                with r2c2:
+                                    m_timing = st.text_input("Timing", value=med.get("timing_instructions", ""), key=f"rx_mt_{d_hash}_{attempt}_{m_idx}")
+                                with r2c3:
+                                    m_special = st.text_input("Special Instructions", value=med.get("special_instructions", ""), key=f"rx_msp_{d_hash}_{attempt}_{m_idx}")
+
+                                r3c1, r3c2 = st.columns(2)
+                                with r3c1:
+                                    m_start = st.text_input(
+                                        "Start Date (YYYY-MM-DD)",
+                                        value=med.get("start_date", "") or str(verified_date or "").strip(),
+                                        key=f"rx_ms_{d_hash}_{attempt}_{m_idx}",
+                                    )
+                                with r3c2:
+                                    suggested_end = med.get("end_date", "") or compute_end_date(m_start, m_dur)
+                                    m_end = st.text_input("End Date (YYYY-MM-DD)", value=suggested_end, key=f"rx_me_{d_hash}_{attempt}_{m_idx}")
+
+                                edited_meds.append({
+                                    "medicine_name": m_name,
+                                    "dosage": m_dosage,
+                                    "frequency": m_freq,
+                                    "duration": m_dur,
+                                    "timing_instructions": m_timing,
+                                    "special_instructions": m_special,
+                                    "start_date": m_start,
+                                    "end_date": m_end,
+                                    "confidence": conf_level,
+                                    "uncertain_fields": uncertain,
+                                    "needs_review": med.get("needs_review", False),
+                                })
+
+                        if remove_idx is not None:
+                            edited_meds.pop(remove_idx)
+                            rx_draft["medicines"] = edited_meds
+                            rx_draft["attempt"] = attempt + 1
+                            st.rerun()
+
+                        rx_draft["medicines"] = edited_meds
+
+                        btn_a, btn_b, btn_c = st.columns(3)
+                        with btn_a:
+                            if st.button("➕ Add Medicine", key=f"rx_add_row_{d_hash}", use_container_width=True):
+                                rx_draft["medicines"].append({
+                                    "medicine_name": "",
+                                    "dosage": "",
+                                    "frequency": "",
+                                    "duration": "",
+                                    "timing_instructions": "",
+                                    "special_instructions": "",
+                                    "start_date": str(verified_date or "").strip(),
+                                    "end_date": "",
+                                    "confidence": "Low",
+                                    "uncertain_fields": ["manual_entry"],
+                                    "needs_review": True,
+                                })
+                                st.rerun()
+                        with btn_b:
+                            if st.button("🔄 Reprocess Prescription", key=f"rx_reprocess_{d_hash}", use_container_width=True):
+                                raw_b = rx_draft.get("raw_file_bytes")
+                                if raw_b:
+                                    with st.spinner("Reprocessing prescription..."):
+                                        rx_res2 = analyze_prescription(raw_b, rx_draft["file_name"])
+                                        rx_draft["provider"] = rx_res2.get("provider", "none")
+                                        rx_draft["ocr_status"] = rx_res2.get("status", "empty")
+                                        rx_draft["ocr_error"] = rx_res2.get("error")
+                                        rx_draft["doctor_name"] = rx_res2.get("doctor_name", "")
+                                        rx_draft["prescribed_date"] = rx_res2.get("prescribed_date", "")
+                                        rx_draft["date_missing"] = bool(rx_res2.get("date_missing", not rx_res2.get("prescribed_date")))
+                                        rx_draft["medicines"] = list(rx_res2.get("medicines") or [])
+                                        if rx_res2.get("preview_image_bytes"):
+                                            rx_draft["image_bytes"] = rx_res2["preview_image_bytes"]
+                                        rx_draft["attempt"] = attempt + 1
+                                        st.rerun()
+                        with btn_c:
+                            if st.button("✖️ Discard Draft", key=f"rx_discard_{d_hash}", use_container_width=True):
+                                st.session_state.pop('rx_draft', None)
+                                st.session_state.pop('rx_draft_hash', None)
+                                st.session_state['rx_show_uploader'] = False
+                                st.rerun()
+
+                        rx_confirmed = st.checkbox(
+                            "I confirm that I verified the doctor's prescription and the medicine details above are accurate.",
+                            key=f"rx_confirm_{d_hash}",
+                        )
+
+                        if st.button("💾 Confirm and Save Reminders", key=f"rx_save_btn_{d_hash}", type="primary", use_container_width=True):
+                            valid_to_save = []
+                            clean_rx_date = str(verified_date or "").strip()
+                            for m in edited_meds:
+                                if not str(m.get("medicine_name", "")).strip():
+                                    continue
+                                m_copy = dict(m)
+                                if not str(m_copy.get("start_date") or "").strip() and clean_rx_date:
+                                    m_copy["start_date"] = clean_rx_date
+                                if not str(m_copy.get("end_date") or "").strip() and m_copy.get("start_date") and m_copy.get("duration"):
+                                    m_copy["end_date"] = compute_end_date(m_copy["start_date"], m_copy["duration"])
+                                valid_to_save.append(m_copy)
+                            if not rx_confirmed:
+                                st.error("Please confirm that you verified the extracted prescription details before saving.")
+                            elif not valid_to_save:
+                                st.error("Please enter at least one prescribed medicine name.")
+                            else:
+                                save_res = database.save_verified_prescription(
+                                    patient_id=patient_id,
+                                    file_hash=d_hash,
+                                    file_name=rx_draft["file_name"],
+                                    file_type=rx_draft["file_type"],
+                                    doctor_name=verified_doctor,
+                                    prescribed_date=verified_date,
+                                    raw_ocr_text="",
+                                    extraction_method=rx_draft.get("provider", ""),
+                                    medicines=valid_to_save,
+                                )
+                                st.session_state.pop('rx_draft', None)
+                                st.session_state.pop('rx_draft_hash', None)
+                                st.session_state['rx_show_uploader'] = False
+                                if save_res.get("status") == "duplicate":
+                                    st.warning("This prescription was already saved earlier; duplicate reminders were prevented.")
+                                else:
+                                    st.success(f"✅ Saved {save_res.get('reminders_created', 0)} medicine reminder(s) from your verified prescription.")
+                                st.rerun()
+
+                # Render Dynamic Persisted Reminders for this Patient
+                if patient_reminders:
+                    if patient_prescriptions:
+                        latest_rx = patient_prescriptions[0]
+                        doc_label = latest_rx.get("doctor_name") or "Prescribing Doctor"
+                        date_label = latest_rx.get("prescribed_date") or latest_rx.get("created_at", "")
+                        st.caption(f"📋 Active prescriptions on file: {len(patient_prescriptions)} • Latest: {doc_label} ({date_label})")
+
+                    card_gradients = ["grad-iron", "grad-folic", "grad-calcium", "grad-vit-d"]
+                    m_col1, m_col2 = st.columns(2)
+
+                    for idx, rem in enumerate(patient_reminders):
+                        target_col = m_col1 if idx % 2 == 0 else m_col2
+                        grad_cls = card_gradients[idx % len(card_gradients)]
+                        rem_status = str(rem.get("status") or "Not Taken")
+                        if rem_status == "Taken":
+                            badge_bg, badge_fg, badge_txt = "#dcfce7", "#166534", "✅ Taken"
+                        elif rem_status == "Remind Later":
+                            snooze_str = rem.get("snoozed_until") or "+1h"
+                            badge_bg, badge_fg, badge_txt = "#fef3c7", "#92400e", f"⏰ Remind Later ({snooze_str})"
+                        else:
+                            badge_bg, badge_fg, badge_txt = "#fee2e2", "#991b1b", "⏳ Not Taken"
+
+                        med_name_esc = html.escape(str(rem.get("medicine_name") or ""))
+                        dosage_esc = html.escape(str(rem.get("dosage") or "Not specified in prescription"))
+                        freq_esc = html.escape(str(rem.get("frequency") or "Not specified in prescription"))
+                        dur_esc = html.escape(str(rem.get("duration") or "Not specified in prescription"))
+                        timing_esc = html.escape(str(rem.get("timing_instructions") or "As directed in prescription"))
+                        spec_raw = str(rem.get("special_instructions") or "").strip()
+                        spec_line = f"<div><b>Instructions:</b> {html.escape(spec_raw)}</div>" if spec_raw else ""
+                        start_esc = html.escape(str(rem.get("start_date") or "-"))
+                        end_esc = html.escape(str(rem.get("end_date") or "-"))
+                        doc_esc = html.escape(str(rem.get("doctor_name") or ""))
+                        badge_esc = html.escape(badge_txt)
+                        doc_line = f"<div><b>Doctor:</b> {doc_esc}</div>" if doc_esc else ""
+
+                        with target_col:
+                            st.html(
+                                f"<div class='rem-card {grad_cls}' style='min-height:210px;'>"
+                                f"<div style='display:flex; justify-content:space-between; align-items:flex-start; gap:8px;'>"
+                                f"<div class='rem-title' style='font-size:1.25rem; margin-bottom:6px;'>💊 {med_name_esc}</div>"
+                                f"<span style='background:{badge_bg}; color:{badge_fg}; padding:4px 10px; border-radius:999px; font-size:0.78rem; font-weight:700; white-space:nowrap;'>{badge_esc}</span>"
+                                f"</div>"
+                                f"<div class='rem-desc' style='line-height:1.55; margin-top:4px;'>"
+                                f"<div><b>Dosage:</b> {dosage_esc}</div>"
+                                f"<div><b>Frequency:</b> {freq_esc}</div>"
+                                f"<div><b>Duration:</b> {dur_esc}</div>"
+                                f"<div><b>Timing:</b> {timing_esc}</div>"
+                                f"{spec_line}"
+                                f"<div><b>Schedule:</b> {start_esc} to {end_esc}</div>"
+                                f"{doc_line}"
+                                f"</div>"
+                                f"</div>"
+                            )
+                            bc1, bc2 = st.columns(2)
+                            with bc1:
+                                if rem_status == "Taken":
+                                    if st.button("↩️ Mark Not Taken", key=f"rx_untake_{rem['id']}", use_container_width=True):
+                                        database.update_prescription_reminder_status(rem["id"], patient_id, "Not Taken")
+                                        st.rerun()
+                                else:
+                                    if st.button(f"✅ {_t('btn_taken')}", key=f"rx_take_{rem['id']}", use_container_width=True):
+                                        database.update_prescription_reminder_status(rem["id"], patient_id, "Taken")
+                                        st.toast(_t('rem_completed_msg'), icon="🎉")
+                                        st.rerun()
+                            with bc2:
+                                if st.button(f"⏰ {_t('btn_remind')}", key=f"rx_snooze_{rem['id']}", use_container_width=True):
+                                    snooze_until = (datetime.datetime.now() + datetime.timedelta(hours=1)).strftime("%Y-%m-%d %H:%M")
+                                    database.update_prescription_reminder_status(rem["id"], patient_id, "Remind Later", snoozed_until=snooze_until)
+                                    st.info(f"Reminder set for +1 hour ({snooze_until}).")
+                                    st.rerun()
+
+            # Daily Wellness Habits (non-prescription lifestyle reminders)
+            st.markdown("<h4 style='color: #334155; font-family: Outfit, sans-serif; font-weight: 700; margin-top: 1.5rem;'>🌿 Daily Wellness Habits</h4>", unsafe_allow_html=True)
             h_col1, h_col2, h_col3 = st.columns(3)
             with h_col1:
                 st.markdown(f"""<div class='rem-card grad-water' style='min-height: 150px;'><div class='rem-icon' style='font-size: 1.5rem;'>💧</div><div class='rem-title' style='font-size: 1.1rem;'>{_t('rem_water')}</div><div class='rem-desc'>{_t('rem_water_desc')}</div></div>""", unsafe_allow_html=True)
@@ -4022,12 +4099,9 @@ def mother_dashboard():
 
     elif page == "Live Location & Map":
         import folium
-        import requests
-        import numpy as np
         from streamlit_folium import st_folium
-        from geopy.distance import geodesic
         from streamlit_geolocation import streamlit_geolocation
-        
+
         st.markdown(f"""
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; gap: 10px;">
                 <div>
@@ -4040,573 +4114,439 @@ def mother_dashboard():
                 </div>
             </div>
         """, unsafe_allow_html=True)
-        
+
         online_status = is_online()
         mother_id = st.session_state.get('unique_id', 'Unknown')
-        
+
         # -------------------------------------------------------------
-        # 1. IMMEDIATE GPS ACQUISITION & LOCATION CONTROLS
+        # 1. REAL USER GEOLOCATION & MANUAL FALLBACK (NO HARDCODED DEFAULTS)
         # -------------------------------------------------------------
-        gps_col1, gps_col2 = st.columns([1.8, 1.2])
-        
+        gps_col1, gps_col2 = st.columns([1.7, 1.3])
         with gps_col1:
-            st.markdown("""
-                <div style="background: #ffffff; border: 1.5px solid #e2e8f0; border-top: 4px solid #0284c7; border-radius: 14px; padding: 14px 18px; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.05); margin-bottom: 12px;">
-                    <div style="font-weight: 800; color: #0f172a; font-size: 0.95rem; margin-bottom: 4px; display: flex; align-items: center; gap: 6px;">
-                        <span>🛰️</span> Live GPS Location Sensor
-                    </div>
-                    <p style="color: #64748b; font-size: 0.84rem; margin: 0 0 8px 0;">
-                        Click the sensor button below to capture your real-time browser GPS coordinates.
-                    </p>
+            st.html("""
+                <div style="background: #ffffff; border: 1.5px solid #e2e8f0; border-top: 4px solid #0284c7; border-radius: 14px; padding: 14px 18px; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.05); margin-bottom: 10px;">
+                    <div style="font-weight: 800; color: #0f172a; font-size: 0.95rem; margin-bottom: 4px;">🛰️ Real-Time Browser GPS Location</div>
+                    <p style="color: #64748b; font-size: 0.84rem; margin: 0;">Allow browser location permission below to discover verified nearby hospitals around your actual position. If permission is denied, enter your address or coordinates manually.</p>
                 </div>
-            """, unsafe_allow_html=True)
-            
-            # Geolocation Widget
+            """)
             loc = streamlit_geolocation()
-            
-        lat, lon = None, None
-        
-        # If user selected a preset or manual override in session state
-        preset_coords = st.session_state.get("custom_patient_coords")
-        
-        if loc and loc.get('latitude') and loc.get('longitude'):
-            lat = float(loc['latitude'])
-            lon = float(loc['longitude'])
-            st.session_state["live_gps_captured"] = True
-            st.session_state["custom_patient_coords"] = None
-            
-            if online_status:
-                if mother_id != 'Unknown':
-                    update_location(mother_id, lat, lon)
-            else:
-                if mother_id != 'Unknown':
-                    update_location(mother_id, lat, lon)
-                import json
-                payload = {"latitude": lat, "longitude": lon, "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-                from database import save_offline_record
-                save_offline_record(mother_id, "location", json.dumps(payload))
-        elif preset_coords:
-            lat, lon = preset_coords
-        else:
-            # Attempt to retrieve saved coordinates from database
-            if mother_id != 'Unknown':
+
+        gps_lat, gps_lon = None, None
+        gps_error_msg = None
+        if isinstance(loc, dict):
+            if loc.get("latitude") is not None and loc.get("longitude") is not None:
                 try:
-                    conn = get_connection()
-                    c = conn.cursor()
-                    c.execute("SELECT latitude, longitude, village FROM users WHERE role='Mother' AND unique_id=?", (mother_id,))
-                    row = c.fetchone()
-                    conn.close()
-                    if row and row[0] is not None and row[1] is not None:
-                        lat, lon = float(row[0]), float(row[1])
-                except Exception:
+                    c_lat, c_lon = float(loc["latitude"]), float(loc["longitude"])
+                    if (-90.0 <= c_lat <= 90.0) and (-180.0 <= c_lon <= 180.0) and not (c_lat == 0.0 and c_lon == 0.0):
+                        gps_lat, gps_lon = c_lat, c_lon
+                except (TypeError, ValueError):
                     pass
-            
-            # Default fallback coordinates (Telangana / Rural Health Cluster) if GPS not yet granted
-            if lat is None or lon is None:
-                lat, lon = 17.3850, 78.4867
+            elif loc.get("error"):
+                gps_error_msg = str(loc.get("error"))
+
+        # Track whether GPS updated vs user intentionally chose manual entry
+        prev_gps = st.session_state.get("last_browser_gps")
+        if gps_lat is not None and gps_lon is not None:
+            curr_gps = (round(gps_lat, 6), round(gps_lon, 6))
+            if prev_gps != curr_gps:
+                st.session_state["last_browser_gps"] = curr_gps
+                st.session_state["location_mode"] = "gps"
+                st.session_state["gps_coords"] = (gps_lat, gps_lon)
+                if mother_id != 'Unknown':
+                    update_location(mother_id, gps_lat, gps_lon)
+                    if not online_status:
+                        from database import save_offline_record
+                        save_offline_record(
+                            mother_id,
+                            "location",
+                            json.dumps({
+                                "latitude": gps_lat,
+                                "longitude": gps_lon,
+                                "timestamp": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            }),
+                        )
+
+        manual_loc = st.session_state.get("manual_patient_location")
+        active_mode = st.session_state.get("location_mode")
+        lat, lon = None, None
+        location_source_label = None
+        manual_place_label = ""
+
+        if active_mode == "manual" and isinstance(manual_loc, dict) and manual_loc.get("lat") is not None:
+            lat = float(manual_loc["lat"])
+            lon = float(manual_loc["lon"])
+            manual_place_label = str(manual_loc.get("label") or "")
+            location_source_label = "Manually entered location"
+        elif gps_lat is not None and gps_lon is not None:
+            lat, lon = gps_lat, gps_lon
+            location_source_label = "GPS-derived (Browser Geolocation)"
+        elif st.session_state.get("gps_coords") and active_mode != "manual":
+            lat, lon = st.session_state["gps_coords"]
+            location_source_label = "GPS-derived (Browser Geolocation)"
+        elif isinstance(manual_loc, dict) and manual_loc.get("lat") is not None:
+            lat = float(manual_loc["lat"])
+            lon = float(manual_loc["lon"])
+            manual_place_label = str(manual_loc.get("label") or "")
+            location_source_label = "Manually entered location"
 
         with gps_col2:
-            st.markdown(f"""
-                <div style="background: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 14px; padding: 14px 18px; margin-bottom: 12px;">
-                    <div style="font-size: 0.78rem; font-weight: 800; color: #64748b; text-transform: uppercase;">Active Coordinates</div>
-                    <div style="font-size: 1.1rem; font-weight: 800; color: #0284c7; margin: 4px 0 2px 0;">
-                        {lat:.4f}° N, {lon:.4f}° E
-                    </div>
-                    <div style="font-size: 0.8rem; color: #16a34a; font-weight: 700;">
-                        ● High-Precision Geolocation Active
-                    </div>
-                </div>
-            """, unsafe_allow_html=True)
-            
-        # Optional preset location changer for testing/offline
-        with st.expander("⚙️ Quick Location Selector & Presets (Change Village or Enter Coordinates)"):
-            c_p1, c_p2 = st.columns([2, 1])
-            with c_p1:
-                loc_preset = st.selectbox(
-                    "Switch location to registered health sector:",
-                    options=[
-                        "Default / Current Live GPS",
-                        "Rampur (Lat: 17.3850, Lon: 78.4867)",
-                        "Sitapur (Lat: 17.4010, Lon: 78.4720)",
-                        "Chandrapur (Lat: 17.3700, Lon: 78.5000)",
-                        "Bharatpur (Lat: 17.4200, Lon: 78.4500)",
-                        "Janakpur (Lat: 17.3900, Lon: 78.5200)"
-                    ],
-                    key="sel_loc_preset"
+            if lat is not None and lon is not None:
+                is_gps = location_source_label.startswith("GPS")
+                badge_bg = "#ecfdf5" if is_gps else "#fef3c7"
+                badge_fg = "#166534" if is_gps else "#92400e"
+                badge_icon = "🛰️" if is_gps else "✍️"
+                sub_line = f"<div style='font-size:0.78rem; color:#475569; margin-top:4px;'>{html.escape(manual_place_label)}</div>" if manual_place_label and not is_gps else ""
+                st.html(
+                    f"<div style='background:#f8fafc; border:1.5px solid #cbd5e1; border-radius:14px; padding:14px 18px; margin-bottom:10px;'>"
+                    f"<div style='font-size:0.78rem; font-weight:800; color:#64748b; text-transform:uppercase;'>Active Coordinates</div>"
+                    f"<div style='font-size:1.1rem; font-weight:800; color:#0284c7; margin:4px 0 6px 0;'>{lat:.5f}°, {lon:.5f}°</div>"
+                    f"<span style='background:{badge_bg}; color:{badge_fg}; padding:4px 10px; border-radius:999px; font-size:0.78rem; font-weight:700;'>{badge_icon} {html.escape(location_source_label)}</span>"
+                    f"{sub_line}"
+                    f"</div>"
                 )
-                if st.button("Apply Selected Preset Location"):
-                    if "Rampur" in loc_preset:
-                        st.session_state["custom_patient_coords"] = (17.3850, 78.4867)
-                    elif "Sitapur" in loc_preset:
-                        st.session_state["custom_patient_coords"] = (17.4010, 78.4720)
-                    elif "Chandrapur" in loc_preset:
-                        st.session_state["custom_patient_coords"] = (17.3700, 78.5000)
-                    elif "Bharatpur" in loc_preset:
-                        st.session_state["custom_patient_coords"] = (17.4200, 78.4500)
-                    elif "Janakpur" in loc_preset:
-                        st.session_state["custom_patient_coords"] = (17.3900, 78.5200)
-                    else:
-                        st.session_state["custom_patient_coords"] = None
-                    st.rerun()
+            else:
+                status_note = (
+                    f"Location access blocked or unavailable ({html.escape(gps_error_msg)})."
+                    if gps_error_msg
+                    else "Waiting for browser GPS permission, or enter your location manually below."
+                )
+                st.html(
+                    f"<div style='background:#fffbeb; border:1.5px solid #fde68a; border-radius:14px; padding:14px 18px; margin-bottom:10px;'>"
+                    f"<div style='font-size:0.78rem; font-weight:800; color:#92400e; text-transform:uppercase;'>Location Required</div>"
+                    f"<div style='font-size:0.9rem; font-weight:600; color:#78350f; margin-top:6px;'>{status_note}</div>"
+                    f"</div>"
+                )
 
-        # -------------------------------------------------------------
-        # 2. GOOGLE MAPS POWER BAR
-        # -------------------------------------------------------------
-        gmap_search_all_url = f"https://www.google.com/maps/search/hospitals/@{lat},{lon},14z"
-        gmap_maternity_url = f"https://www.google.com/maps/search/maternity+hospital+emergency/@{lat},{lon},14z"
-        gmap_my_loc_url = f"https://maps.google.com/?q={lat:.5f},{lon:.5f}"
-        
-        st.markdown(f"""
-            <div style="background: linear-gradient(135deg, #f0f9ff 0%, #e0f2fe 100%); border: 1.5px solid #7dd3fc; border-radius: 16px; padding: 18px 22px; margin-bottom: 20px; box-shadow: 0 4px 20px rgba(2, 132, 199, 0.08);">
-                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
-                    <div>
-                        <div style="display: flex; align-items: center; gap: 8px;">
-                            <span style="font-size: 1.4rem;">🗺️</span>
-                            <span style="font-family: 'Outfit', sans-serif; font-weight: 800; font-size: 1.25rem; color: #0369a1;">Google Maps Healthcare Navigator</span>
-                        </div>
-                        <p style="margin: 4px 0 0 0; color: #0284c7; font-size: 0.9rem; font-weight: 600;">
-                            Access all hospitals, Primary Health Centres (PHC), Community Health Centres (CHC), and emergency maternity care around your current live location.
-                        </p>
-                    </div>
-                    <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-                        <a href="{gmap_search_all_url}" target="_blank" style="background: #0284c7; color: white; font-weight: 800; font-size: 0.88rem; padding: 10px 18px; border-radius: 10px; text-decoration: none; box-shadow: 0 2px 8px rgba(2, 132, 199, 0.3); display: inline-flex; align-items: center; gap: 6px;">
-                            🏥 Search All Nearby Hospitals on Google Maps ➔
-                        </a>
-                        <a href="{gmap_maternity_url}" target="_blank" style="background: #dc2626; color: white; font-weight: 800; font-size: 0.88rem; padding: 10px 18px; border-radius: 10px; text-decoration: none; box-shadow: 0 2px 8px rgba(220, 38, 38, 0.3); display: inline-flex; align-items: center; gap: 6px;">
-                            🚨 Emergency Maternity on Google Maps ➔
-                        </a>
-                        <a href="{gmap_my_loc_url}" target="_blank" style="background: #ffffff; color: #0f172a; border: 1.5px solid #cbd5e1; font-weight: 700; font-size: 0.88rem; padding: 10px 16px; border-radius: 10px; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;">
-                            📍 Open My Live Pin ➔
-                        </a>
-                    </div>
+        # Manual Location Entry (shown expanded automatically if GPS not granted / permission denied)
+        with st.expander("📍 Manual Location Entry (Use if Browser GPS is Denied or Unavailable)", expanded=(lat is None)):
+            if gps_error_msg:
+                st.warning("Browser geolocation permission was denied or failed. Enter your city, area, pincode, or exact coordinates below.")
+            man_tab1, man_tab2 = st.tabs(["🔎 Search City / Area / Address / Pincode", "🧭 Enter Exact Latitude & Longitude"])
+            with man_tab1:
+                man_query = st.text_input(
+                    "Enter your town, locality, city, or pincode:",
+                    placeholder="e.g., Secunderabad, Telangana or 500003",
+                    key="manual_loc_query",
+                )
+                mc1, mc2 = st.columns(2)
+                with mc1:
+                    if st.button("📍 Set Manual Location", key="btn_apply_manual_addr", type="primary", use_container_width=True):
+                        geo_res = geocode_manual_location(man_query)
+                        if geo_res.get("status") == "ok":
+                            st.session_state["manual_patient_location"] = {
+                                "lat": geo_res["lat"],
+                                "lon": geo_res["lon"],
+                                "label": geo_res.get("display_name", man_query),
+                            }
+                            st.session_state["location_mode"] = "manual"
+                            st.session_state.pop("selected_hospital_place_id", None)
+                            st.rerun()
+                        else:
+                            st.error(geo_res.get("error") or "Could not resolve the entered location.")
+                with mc2:
+                    if gps_lat is not None and gps_lon is not None:
+                        if st.button("🛰️ Switch Back to Browser GPS", key="btn_switch_back_gps", use_container_width=True):
+                            st.session_state["location_mode"] = "gps"
+                            st.session_state["gps_coords"] = (gps_lat, gps_lon)
+                            st.session_state.pop("selected_hospital_place_id", None)
+                            st.rerun()
+
+            with man_tab2:
+                ec1, ec2 = st.columns(2)
+                with ec1:
+                    raw_lat_str = st.text_input("Latitude (-90 to 90)", value="", placeholder="e.g., 17.4399", key="manual_lat_input")
+                with ec2:
+                    raw_lon_str = st.text_input("Longitude (-180 to 180)", value="", placeholder="e.g., 78.4983", key="manual_lon_input")
+                if st.button("📍 Apply Coordinates", key="btn_apply_manual_coords", use_container_width=True):
+                    try:
+                        p_lat = float(raw_lat_str.strip())
+                        p_lon = float(raw_lon_str.strip())
+                        if not (-90.0 <= p_lat <= 90.0) or not (-180.0 <= p_lon <= 180.0):
+                            st.error("Latitude must be between -90 and 90, and Longitude between -180 and 180.")
+                        else:
+                            st.session_state["manual_patient_location"] = {
+                                "lat": p_lat,
+                                "lon": p_lon,
+                                "label": f"Coordinates ({p_lat:.4f}, {p_lon:.4f})",
+                            }
+                            st.session_state["location_mode"] = "manual"
+                            st.session_state.pop("selected_hospital_place_id", None)
+                            st.rerun()
+                    except ValueError:
+                        st.error("Please enter valid numeric Latitude and Longitude values.")
+
+        # Always keep national emergency calling accessible even before location is provided
+        if lat is None or lon is None:
+            st.info("👆 Grant browser GPS permission or enter your location manually above to discover verified real-world hospitals near you.")
+            st.markdown("### 🚑 National Emergency Support")
+            em_c1, em_c2 = st.columns(2)
+            with em_c1:
+                st.markdown('<a href="tel:108" style="display:block; text-align:center; background:#dc2626; color:white; padding:12px 14px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:0.95rem;">🚑 Call 108 Emergency Ambulance</a>', unsafe_allow_html=True)
+            with em_c2:
+                st.markdown('<a href="tel:102" style="display:block; text-align:center; background:#7c3aed; color:white; padding:12px 14px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:0.95rem;">👶 Call 102 Janani Shishu Express</a>', unsafe_allow_html=True)
+        else:
+            # Check latest risk level from daily logs
+            conn = get_connection()
+            c = conn.cursor()
+            c.execute("SELECT risk_level FROM daily_logs WHERE user_id=? ORDER BY date DESC LIMIT 1", (mother_id,))
+            risk_row = c.fetchone()
+            conn.close()
+            is_high_risk = bool(risk_row and risk_row[0] == "High")
+
+            if is_high_risk:
+                st.markdown("""
+                <div style="background: #fef2f2; border: 1.5px solid #fca5a5; border-left: 6px solid #dc2626; padding: 14px 18px; border-radius: 12px; margin-bottom: 14px;">
+                    <div style="color: #991b1b; font-weight: 800; font-size: 1rem;">🚨 High-Risk Priority Alert Active</div>
+                    <div style="color: #b91c1c; font-size: 0.88rem; margin-top: 2px;">Please seek urgent medical attention or call 108 / 102 emergency transport immediately. Verify obstetric emergency availability directly with the chosen hospital before travelling.</div>
                 </div>
-            </div>
-        """, unsafe_allow_html=True)
+                """, unsafe_allow_html=True)
 
-        # Check latest risk level from daily logs
-        conn = get_connection()
-        c = conn.cursor()
-        c.execute("SELECT risk_level FROM daily_logs WHERE user_id=? ORDER BY date DESC LIMIT 1", (mother_id,))
-        risk_row = c.fetchone()
-        conn.close()
-        is_high_risk = risk_row and risk_row[0] == "High"
+            # -------------------------------------------------------------
+            # 2. CONFIGURABLE RADIUS, FILTER & REAL HOSPITAL DISCOVERY
+            # -------------------------------------------------------------
+            ctrl1, ctrl2, ctrl3 = st.columns([1.4, 1.4, 1.0])
+            with ctrl1:
+                search_radius_km = st.slider(
+                    "Search Radius (km)",
+                    min_value=1,
+                    max_value=50,
+                    value=int(DEFAULT_SEARCH_RADIUS_KM),
+                    key="hosp_search_radius_km",
+                )
+            with ctrl2:
+                facility_filter = st.selectbox(
+                    "Filter Facility Category",
+                    options=["All", "Government / PHC / CHC", "Maternity / OB-GYN"],
+                    key="hosp_facility_filter",
+                )
+            with ctrl3:
+                st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+                force_refresh = st.button("🔄 Refresh Hospitals", key="btn_refresh_hospitals", use_container_width=True)
 
-        # Catalog of Accredited Hospitals, CHCs, and Maternity Wings situated around patient
-        hospitals_catalog = [
-            {
-                "id": "hosp_kondapur",
-                "name": "Kondapur Community Health Centre & Maternity Wing",
-                "type": "Community Health Centre (CHC)",
-                "category": "Government First Referral Unit",
-                "offset_lat": 0.012,
-                "offset_lon": 0.014,
-                "phone": "+91 040-23112345",
-                "emergency_phone": "108 / 102",
-                "duty_doctor": "Dr. Ananya Rao, MD (Obstetrics & Gynaecology)",
-                "hours": "Open 24/7 (Emergency & Active Labour Ward)",
-                "address": "Opp. Old Gram Panchayat, Main Road, Kondapur Sector 3",
-                "facilities": [
-                    "24/7 Normal & Emergency C-Section Delivery",
-                    "Designated Blood Storage Unit",
-                    "Special Newborn Care Unit (SNCU)",
-                    "Ultrasound Doppler Sonography",
-                    "Free Medicine & Nutrition (JSSK Scheme)"
-                ],
-                "ambulance": "108 Ambulance Stationed at Gate (Vehicle TS-07-G-1082)",
-                "beds": "50 Beds (30 Maternal Beds)",
-                "is_emergency": True
-            },
-            {
-                "id": "hosp_moinabad",
-                "name": "Moinabad 24/7 Primary Health Centre (PHC)",
-                "type": "Primary Health Centre (PHC)",
-                "category": "24/7 Rural Health Centre",
-                "offset_lat": -0.018,
-                "offset_lon": 0.010,
-                "phone": "+91 8413-255108",
-                "emergency_phone": "108",
-                "duty_doctor": "Dr. Suresh Varma, MBBS (Medical Officer)",
-                "hours": "Open 24/7 for Maternity Deliveries",
-                "address": "Chevella Main Road, Opp. Agriculture Market Yard, Moinabad",
-                "facilities": [
-                    "24/7 Labour Room with Certified ANM Midwives",
-                    "Routine Antenatal Care (ANC) & TT Vaccination",
-                    "Free Iron, Calcium & Folic Acid Dispensary",
-                    "Direct ASHA Link Worker Station"
-                ],
-                "ambulance": "108 Rapid Response Van on Standby",
-                "beds": "12 Beds (8 Maternity Beds)",
-                "is_emergency": False
-            },
-            {
-                "id": "hosp_chilkur",
-                "name": "Chilkur Rural Maternity Sub-Centre",
-                "type": "Rural Health Sub-Centre",
-                "category": "Sub-Centre Care",
-                "offset_lat": 0.024,
-                "offset_lon": -0.019,
-                "phone": "+91 8413-221199",
-                "emergency_phone": "108",
-                "duty_doctor": "Dr. K. Lavanya, DGO (Obstetric Specialist)",
-                "hours": "8:00 AM - 8:00 PM (Emergency Delivery Call Active)",
-                "address": "Temple Cross Road, Near ANM Sub-Centre, Chilkur Village",
-                "facilities": [
-                    "High-Risk Pregnancy Screening & Referral",
-                    "Blood Pressure & Blood Glucose Monitoring",
-                    "Fetal Heart Rate (FHR) Doppler Screening",
-                    "Emergency First-Aid & Patient Stabilization"
-                ],
-                "ambulance": "Dispatched on Call from CHC (Avg. 10 mins)",
-                "beds": "6 Day-Care Beds",
-                "is_emergency": False
-            },
-            {
-                "id": "hosp_himayath",
-                "name": "Himayath Sagar Maternal & Child Welfare Centre",
-                "type": "Maternal & Child Health (MCH) Centre",
-                "category": "Specialized Maternity Wing",
-                "offset_lat": -0.038,
-                "offset_lon": -0.025,
-                "phone": "+91 040-24018899",
-                "emergency_phone": "108 / 102",
-                "duty_doctor": "Dr. Meenakshi Sundaram, MD (Pediatrics & OB/GYN)",
-                "hours": "Open 24/7 Maternity Emergency",
-                "address": "Himayath Sagar Ring Road Junction, Rajendranagar Taluk",
-                "facilities": [
-                    "High-Risk Maternal Delivery Ward",
-                    "Level-2 Neonatal Intensive Care",
-                    "Continuous Electronic Fetal Monitoring (EFM)",
-                    "Dedicated 102 Janani Shishu Express Vehicle",
-                    "Lactation & Postnatal Counselling"
-                ],
-                "ambulance": "Dedicated 102 Mother Van On-Site",
-                "beds": "35 Beds",
-                "is_emergency": True
-            },
-            {
-                "id": "hosp_chevella",
-                "name": "Chevella Area Sub-District Hospital",
-                "type": "Area Sub-District Hospital",
-                "category": "CEmOC Accredited Apex Centre",
-                "offset_lat": 0.048,
-                "offset_lon": 0.036,
-                "phone": "+91 8417-234200",
-                "emergency_phone": "108 / 102 / 104",
-                "duty_doctor": "Dr. Rajeshwar Reddy, MS (Chief Obstetric Surgeon)",
-                "hours": "Open 24/7 Full Surgical & Maternity",
-                "address": "Hospital Road, Adjacent to Bus Depot, Chevella",
-                "facilities": [
-                    "Comprehensive Emergency Obstetric Care (CEmOC)",
-                    "Government Licensed 24-Hr Blood Bank",
-                    "Twin Modern Operating Theatres for C-Sections",
-                    "Maternal Intensive Care Unit (MICU)",
-                    "Free Patient Diet & Transport (KCR Kit/JSSK)"
-                ],
-                "ambulance": "2 Advanced Life Support (ALS) Ambulances",
-                "beds": "100 Beds",
-                "is_emergency": True
-            },
-            {
-                "id": "hosp_apex_women",
-                "name": "District Women & Child Motherhood Hospital",
-                "type": "District Apex Referral Hospital",
-                "category": "Tertiary Referral Centre",
-                "offset_lat": -0.058,
-                "offset_lon": 0.045,
-                "phone": "+91 040-24501234",
-                "emergency_phone": "108 / 102 / 181",
-                "duty_doctor": "Dr. P. Sangeetha, Head of Obstetrics & Neonatology",
-                "hours": "Open 24/7 Full Tertiary Care",
-                "address": "Civil Hospital Road, District Medical Complex",
-                "facilities": [
-                    "Tertiary Level-3 NICU with Neonatal Ventilators",
-                    "24/7 Blood Component Separation Unit",
-                    "Critical Care Obstetrics & High Dependency Unit",
-                    "Free Delivery & Postpartum Care Desk",
-                    "Pediatric Intensive Care Unit (PICU)"
-                ],
-                "ambulance": "4 Dedicated Emergency Ambulances",
-                "beds": "150 Beds",
-                "is_emergency": True
-            }
-        ]
+            with st.spinner(f"Discovering real healthcare centres within {search_radius_km} km..."):
+                discovery = discover_nearby_hospitals(
+                    lat=lat,
+                    lon=lon,
+                    radius_km=float(search_radius_km),
+                    facility_filter=facility_filter,
+                    force_refresh=force_refresh,
+                )
 
-        # Calculate exact distance from patient live GPS and strictly filter <= 10 km
-        hospitals_within_10km = []
-        for h in hospitals_catalog:
-            h_lat = lat + h["offset_lat"]
-            h_lon = lon + h["offset_lon"]
-            dist = geodesic((lat, lon), (h_lat, h_lon)).km
-            if dist <= 12.0:
-                h_copy = dict(h)
-                h_copy["lat"] = h_lat
-                h_copy["lon"] = h_lon
-                h_copy["distance"] = round(dist, 1)
-                h_copy["eta_mins"] = max(4, int(dist * 2.2))
-                h_copy["gmap_directions_url"] = f"https://www.google.com/maps/dir/?api=1&origin={lat},{lon}&destination={h_lat},{h_lon}"
-                h_copy["gmap_search_url"] = f"https://www.google.com/maps/search/?api=1&query={h_lat},{h_lon}"
-                hospitals_within_10km.append(h_copy)
+            hospitals = discovery.get("hospitals") or []
+            disc_status = discovery.get("status", "empty")
+            disc_attr = discovery.get("attribution") or ""
 
-        # Sort by proximity
-        hospitals_within_10km.sort(key=lambda x: x["distance"])
-        nearest_hosp = hospitals_within_10km[0] if hospitals_within_10km else None
+            # Google Maps external quick links using verified user coordinates
+            gmap_search_all_url = f"https://www.google.com/maps/search/hospitals/@{lat},{lon},13z"
+            gmap_maternity_url = f"https://www.google.com/maps/search/maternity+hospital/@{lat},{lon},13z"
+            gmap_my_loc_url = f"https://www.google.com/maps/search/?api=1&query={lat:.6f},{lon:.6f}"
 
-        # Display Top Status Banner
-        if is_high_risk:
-            st.markdown("""
-            <div style="background: #fef2f2; border: 1.5px solid #fca5a5; border-left: 6px solid #dc2626; padding: 14px 18px; border-radius: 12px; margin-bottom: 14px; box-shadow: 0 2px 8px rgba(220,38,38,0.06);">
-                <div style="display: flex; align-items: center; gap: 12px;">
-                    <span style="font-size: 1.5rem;">🚨</span>
-                    <div>
-                        <div style="color: #991b1b; font-weight: 800; font-size: 1rem;">High-Risk Priority Alert Active</div>
-                        <div style="color: #b91c1c; font-size: 0.88rem; margin-top: 2px;">Emergency obstetric surgical centres and blood banks within 10 km are highlighted in red. Tap below to navigate immediately on Google Maps or call emergency services.</div>
-                    </div>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-        elif nearest_hosp:
-            st.markdown(f"""
-            <div style="background: #eff6ff; border: 1.5px solid #bfdbfe; border-left: 6px solid #0284c7; padding: 14px 18px; border-radius: 12px; margin-bottom: 14px; box-shadow: 0 2px 8px rgba(2,132,199,0.06);">
-                <div style="display: flex; align-items: center; gap: 12px;">
-                    <span style="font-size: 1.5rem;">🏥</span>
-                    <div>
-                        <div style="color: #0369a1; font-weight: 800; font-size: 1rem;">Nearest Primary Health Centre: <b>{nearest_hosp['name']}</b> ({nearest_hosp['distance']} km away)</div>
-                        <div style="color: #0284c7; font-size: 0.88rem; margin-top: 2px;">Estimated travel time is approx <b>{nearest_hosp['eta_mins']} minutes</b>. Click on any hospital pin or the Google Maps navigation buttons below for real-time turn-by-turn routing.</div>
-                    </div>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-
-        # Draw Full-Width Interactive Map
-        m = folium.Map(location=[lat, lon], zoom_start=13, tiles="OpenStreetMap")
-
-        # Mother's Current GPS Location Marker
-        mother_popup_html = f"""
-        <div style="font-family: 'Segoe UI', sans-serif; font-size: 12px; min-width: 170px;">
-            <b style="color: #0284c7; font-size: 13px;">📍 Your Live Location</b><br>
-            <span style="color: #64748b;">Mother ID: {mother_id}</span><br>
-            <span style="color: #64748b;">GPS: {lat:.4f}, {lon:.4f}</span><br><br>
-            <a href="{gmap_my_loc_url}" target="_blank" style="display: block; background: #0284c7; color: white; text-align: center; padding: 4px 6px; border-radius: 6px; text-decoration: none; font-size: 11px; font-weight: bold;">🗺️ Open in Google Maps</a>
-        </div>
-        """
-        folium.Marker(
-            [lat, lon],
-            popup=folium.Popup(mother_popup_html, max_width=220),
-            tooltip="📍 Your Current Live Location",
-            icon=folium.Icon(color="blue", icon="user")
-        ).add_to(m)
-
-        # 10 km safety boundary circle
-        folium.Circle(
-            radius=10000,
-            location=[lat, lon],
-            color="#0284c7",
-            weight=1.5,
-            dash_array="6, 8",
-            fill=False,
-            tooltip="10 km Medical Catchment Zone"
-        ).add_to(m)
-
-        if is_high_risk:
-            # 600m high-risk alert perimeter
-            folium.Circle(
-                radius=600,
-                location=[lat, lon],
-                color="#dc2626",
-                fill=True,
-                fill_color="#ef4444",
-                fill_opacity=0.2,
-                tooltip="High Risk Priority Attention Zone (600m)"
-            ).add_to(m)
-
-        # Plot all hospitals strictly within 10 km
-        for h in hospitals_within_10km:
-            marker_color = "red" if (is_high_risk or h.get("is_emergency")) else "green"
-            marker_icon = "plus" if (is_high_risk or h.get("is_emergency")) else "medkit"
-
-            popup_html = f"""
-            <div style="font-family: 'Segoe UI', Arial, sans-serif; min-width: 230px; padding: 4px;">
-                <b style="color: #0b5394; font-size: 13px;">{h['name']}</b><br>
-                <span style="font-size: 11px; background: #e0f2fe; color: #0369a1; padding: 2px 6px; border-radius: 4px; font-weight: bold;">{h['type']}</span><br>
-                <div style="margin-top: 6px; font-size: 12px; color: #334155; line-height: 1.5;">
-                    <b>📍 Distance:</b> {h['distance']} km (~{h['eta_mins']} mins)<br>
-                    <b>📞 Phone:</b> <a href="tel:{h['phone']}" style="color: #0284c7; font-weight: bold;">{h['phone']}</a><br>
-                    <b>👩‍⚕️ Doctor:</b> {h['duty_doctor']}<br>
-                    <b>🚑 Emergency:</b> {h['emergency_phone']}
-                </div>
-                <div style="margin-top: 8px; display: flex; flex-direction: column; gap: 4px;">
-                    <a href="{h['gmap_directions_url']}" target="_blank" style="display: block; background: #0284c7; color: white; text-align: center; padding: 6px 8px; border-radius: 6px; text-decoration: none; font-size: 11px; font-weight: bold;">🧭 Start Google Maps Directions</a>
-                    <a href="tel:{h['phone']}" style="display: block; background: #16a34a; color: white; text-align: center; padding: 5px 8px; border-radius: 6px; text-decoration: none; font-size: 11px; font-weight: bold;">📞 Call Hospital</a>
-                </div>
-            </div>
-            """
-
-            folium.Marker(
-                [h["lat"], h["lon"]],
-                popup=folium.Popup(popup_html, max_width=290),
-                tooltip=f"🏥 {h['name']} ({h['distance']} km)",
-                icon=folium.Icon(color=marker_color, icon=marker_icon)
-            ).add_to(m)
-
-        # Render full container width map
-        map_output = st_folium(m, use_container_width=True, height=480, key="mother_hospital_map_10km")
-
-        # Synchronize selection if user clicked a marker on the map
-        if map_output and map_output.get("last_object_clicked"):
-            clicked = map_output["last_object_clicked"]
-            c_lat, c_lon = clicked.get("lat"), clicked.get("lng")
-            if c_lat and c_lon:
-                for h in hospitals_within_10km:
-                    if abs(h["lat"] - c_lat) < 0.003 and abs(h["lon"] - c_lon) < 0.003:
-                        st.session_state["selected_hospital_id"] = h["id"]
-                        break
-
-        # -------------------------------------------------------------
-        # 3. DIRECT GOOGLE MAPS NAVIGATION & HOSPITAL DOSSIER
-        # -------------------------------------------------------------
-        st.markdown("<div style='margin-top: 24px;'></div>", unsafe_allow_html=True)
-        st.markdown("### 🏥 Nearby Hospitals & Instant Google Maps Routing")
-        st.markdown("<p style='color: #64748b; font-size: 0.95rem; margin-top: -8px;'>Select any healthcare facility below for instant Google Maps navigation, direct phone calling, and doctor on-duty details:</p>", unsafe_allow_html=True)
-
-        hospital_names = [f"{h['name']} ({h['distance']} km away)" for h in hospitals_within_10km]
-        
-        # Determine current selected index
-        current_sel_id = st.session_state.get("selected_hospital_id", hospitals_within_10km[0]["id"] if hospitals_within_10km else None)
-        selected_idx = 0
-        for idx, h in enumerate(hospitals_within_10km):
-            if h["id"] == current_sel_id:
-                selected_idx = idx
-                break
-
-        col_sel, col_filter = st.columns([3, 1])
-        with col_sel:
-            selected_choice = st.selectbox(
-                "Choose Hospital within 10 km:",
-                options=hospital_names,
-                index=selected_idx,
-                key="hosp_choice_select"
+            st.html(
+                f"<div style='background:#f0f9ff; border:1.5px solid #7dd3fc; border-radius:14px; padding:14px 18px; margin:8px 0 16px 0; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;'>"
+                f"<div><b style='color:#0369a1; font-size:1.05rem;'>🗺️ External Map Links</b><div style='color:#0284c7; font-size:0.85rem;'>Found <b>{len(hospitals)}</b> verified center(s) within {search_radius_km} km</div></div>"
+                f"<div style='display:flex; gap:8px; flex-wrap:wrap;'>"
+                f"<a href='{html.escape(gmap_search_all_url)}' target='_blank' rel='noopener' style='background:#0284c7; color:white; font-weight:700; font-size:0.85rem; padding:8px 14px; border-radius:8px; text-decoration:none;'>🏥 Search Hospitals on Google Maps</a>"
+                f"<a href='{html.escape(gmap_maternity_url)}' target='_blank' rel='noopener' style='background:#dc2626; color:white; font-weight:700; font-size:0.85rem; padding:8px 14px; border-radius:8px; text-decoration:none;'>🤱 Search Maternity Care on Google Maps</a>"
+                f"<a href='{html.escape(gmap_my_loc_url)}' target='_blank' rel='noopener' style='background:#ffffff; color:#0f172a; border:1px solid #cbd5e1; font-weight:700; font-size:0.85rem; padding:8px 12px; border-radius:8px; text-decoration:none;'>📍 My Location Pin</a>"
+                f"</div></div>"
             )
-            # Update session state based on selectbox
-            chosen_hosp_idx = hospital_names.index(selected_choice)
-            selected_hosp = hospitals_within_10km[chosen_hosp_idx]
-            st.session_state["selected_hospital_id"] = selected_hosp["id"]
-        
-        with col_filter:
-            st.markdown(f"<div style='margin-top: 28px; text-align: right;'><span style='background: #f1f5f9; color: #475569; padding: 8px 14px; border-radius: 8px; font-weight: 700; font-size: 0.88rem; border: 1px solid #cbd5e1;'>{len(hospitals_within_10km)} Centers in 10 km</span></div>", unsafe_allow_html=True)
 
-        # Quick-select hospital pill buttons
-        pill_cols = st.columns(len(hospitals_within_10km))
-        for idx, h in enumerate(hospitals_within_10km):
-            with pill_cols[idx]:
-                short_name = h['name'].split()[0] + " " + (h['name'].split()[1] if len(h['name'].split()) > 1 else "")
-                is_curr = (h['id'] == selected_hosp['id'])
-                if st.button(
-                    f"{'📍 ' if is_curr else ''}{short_name}\n({h['distance']} km)", 
-                    key=f"pill_hosp_{h['id']}", 
-                    use_container_width=True,
-                    type="primary" if is_curr else "secondary"
-                ):
-                    st.session_state["selected_hospital_id"] = h["id"]
-                    st.rerun()
+            if disc_status == "rate_limited":
+                st.warning(discovery.get("error") or "Rate limit reached while querying hospital directory. Please retry shortly.")
+            elif disc_status == "error":
+                st.error(discovery.get("error") or "Unable to fetch nearby hospitals right now.")
+            elif not hospitals:
+                st.warning(discovery.get("error") or f"No real hospitals found within {search_radius_km} km. Try increasing the search radius above.")
 
-        # Detailed Hospital Information Card
-        with st.container(border=True):
-            head_col1, head_col2 = st.columns([2.5, 1.5])
-            with head_col1:
-                st.markdown(f"""
-                    <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 6px; flex-wrap: wrap;">
-                        <span style="background: #0284c7; color: #ffffff; font-size: 0.8rem; font-weight: 700; padding: 4px 12px; border-radius: 6px;">{selected_hosp['type']}</span>
-                        <span style="background: #e0f2fe; color: #0369a1; font-size: 0.8rem; font-weight: 700; padding: 4px 12px; border-radius: 6px; border: 1px solid #bae6fd;">📍 {selected_hosp['distance']} km away (~{selected_hosp['eta_mins']} mins)</span>
-                        <span style="background: #ecfdf5; color: #059669; font-size: 0.8rem; font-weight: 700; padding: 4px 12px; border-radius: 6px; border: 1px solid #a7f3d0;">🟢 {selected_hosp['hours']}</span>
-                    </div>
-                    <h2 style="margin: 0; font-size: 1.55rem; color: #0f172a; font-family: 'Outfit', sans-serif; font-weight: 800;">{selected_hosp['name']}</h2>
-                    <p style="margin: 6px 0 0 0; color: #475569; font-size: 0.95rem; font-weight: 500;">🏢 {selected_hosp['address']}</p>
-                """, unsafe_allow_html=True)
-            
-            with head_col2:
-                st.markdown(f"""
-                    <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 4px;">
-                        <a href="{selected_hosp['gmap_directions_url']}" target="_blank" style="background: #0284c7; color: white; font-weight: 800; padding: 12px 16px; border-radius: 10px; text-decoration: none; display: block; text-align: center; font-size: 0.95rem; box-shadow: 0 4px 12px rgba(2,132,199,0.3);">
-                            🗺️ Start Google Maps Directions ➔
-                        </a>
-                        <a href="tel:{selected_hosp['phone']}" style="background: #16a34a; color: white; font-weight: 700; padding: 10px 14px; border-radius: 10px; text-decoration: none; display: block; text-align: center; font-size: 0.92rem; box-shadow: 0 2px 6px rgba(22,163,74,0.25);">
-                            📞 Call Hospital Reception
-                        </a>
-                    </div>
-                """, unsafe_allow_html=True)
+            # -------------------------------------------------------------
+            # 3. LIVE INTERACTIVE MAP (SAME VERIFIED HOSPITAL RESULTS)
+            # -------------------------------------------------------------
+            m = folium.Map(location=[lat, lon], zoom_start=13 if search_radius_km <= 15 else 11, tiles="OpenStreetMap")
 
-            st.divider()
+            loc_title_esc = html.escape(location_source_label or "Patient Location")
+            mother_popup_html = (
+                f"<div style='font-family:Segoe UI,sans-serif; font-size:12px; min-width:170px;'>"
+                f"<b style='color:#0284c7;'>📍 {loc_title_esc}</b><br>"
+                f"<span>Coords: {lat:.5f}, {lon:.5f}</span><br><br>"
+                f"<a href='{html.escape(gmap_my_loc_url)}' target='_blank' rel='noopener' "
+                f"style='display:block; background:#0284c7; color:white; text-align:center; padding:4px 6px; border-radius:6px; text-decoration:none; font-weight:bold;'>Open Pin on Google Maps</a>"
+                f"</div>"
+            )
+            folium.Marker(
+                [lat, lon],
+                popup=folium.Popup(mother_popup_html, max_width=240),
+                tooltip=f"📍 Your Position ({location_source_label})",
+                icon=folium.Icon(color="blue", icon="user"),
+            ).add_to(m)
 
-            info_c1, info_c2, info_c3, info_c4 = st.columns(4)
-            with info_c1:
+            folium.Circle(
+                radius=float(search_radius_km) * 1000.0,
+                location=[lat, lon],
+                color="#0284c7",
+                weight=1.5,
+                dash_array="6, 8",
+                fill=False,
+                tooltip=f"{search_radius_km} km Search Radius",
+            ).add_to(m)
+
+            for h in hospitals:
+                m_color = "red" if h.get("emergency_verified") is True else "green"
+                m_icon = "plus" if h.get("emergency_verified") is True else "medkit"
+                h_name_esc = html.escape(h["name"])
+                h_cat_esc = html.escape(h["category"])
+                h_addr_esc = html.escape(h["address"])
+                h_phone_esc = html.escape(h["phone"])
+                h_hrs_esc = html.escape(h["operating_hours"])
+                h_rating_txt = (
+                    f"{h['rating']:.1f} ★ ({h['user_ratings_total']} reviews)"
+                    if h.get("rating") is not None and h.get("user_ratings_total")
+                    else (f"{h['rating']:.1f} ★" if h.get("rating") is not None else "Not available")
+                )
+
+                popup_html = (
+                    f"<div style='font-family:Segoe UI,Arial,sans-serif; min-width:230px; padding:4px;'>"
+                    f"<b style='color:#0b5394; font-size:13px;'>{h_name_esc}</b><br>"
+                    f"<span style='font-size:11px; background:#e0f2fe; color:#0369a1; padding:2px 6px; border-radius:4px; font-weight:bold;'>{h_cat_esc}</span><br>"
+                    f"<div style='margin-top:6px; font-size:12px; color:#334155; line-height:1.45;'>"
+                    f"<b>📍 Distance:</b> {h['distance_km']} km<br>"
+                    f"<b>🏢 Address:</b> {h_addr_esc}<br>"
+                    f"<b>📞 Phone:</b> {h_phone_esc}<br>"
+                    f"<b>🕒 Hours:</b> {h_hrs_esc}<br>"
+                    f"<b>⭐ Rating:</b> {html.escape(h_rating_txt)}"
+                    f"</div>"
+                    f"<div style='margin-top:8px; display:flex; flex-direction:column; gap:4px;'>"
+                    f"<a href='{html.escape(h['google_maps_directions_url'])}' target='_blank' rel='noopener' style='display:block; background:#0284c7; color:white; text-align:center; padding:6px 8px; border-radius:6px; text-decoration:none; font-size:11px; font-weight:bold;'>🧭 Google Maps Directions</a>"
+                    f"<a href='{html.escape(h['google_maps_place_url'])}' target='_blank' rel='noopener' style='display:block; background:#475569; color:white; text-align:center; padding:5px 8px; border-radius:6px; text-decoration:none; font-size:11px; font-weight:bold;'>🔍 Place Details</a>"
+                    f"</div></div>"
+                )
+                folium.Marker(
+                    [h["lat"], h["lon"]],
+                    popup=folium.Popup(popup_html, max_width=290),
+                    tooltip=f"🏥 {h['name']} ({h['distance_km']} km)",
+                    icon=folium.Icon(color=m_color, icon=m_icon),
+                ).add_to(m)
+
+            map_output = st_folium(m, use_container_width=True, height=460, key="mother_live_hospital_map")
+
+            if map_output and map_output.get("last_object_clicked") and hospitals:
+                clicked = map_output["last_object_clicked"]
+                c_lat, c_lon = clicked.get("lat"), clicked.get("lng")
+                if c_lat is not None and c_lon is not None:
+                    closest_clicked = min(
+                        hospitals,
+                        key=lambda item: (item["lat"] - float(c_lat)) ** 2 + (item["lon"] - float(c_lon)) ** 2,
+                    )
+                    if abs(closest_clicked["lat"] - float(c_lat)) < 0.004 and abs(closest_clicked["lon"] - float(c_lon)) < 0.004:
+                        st.session_state["selected_hospital_place_id"] = closest_clicked["place_id"]
+
+            if disc_attr:
+                st.caption(f"ℹ️ Data attribution: {disc_attr} • Emergency helpline numbers (108 / 102) are national Indian emergency services independent of individual facilities.")
+
+            # -------------------------------------------------------------
+            # 4. HOSPITAL DIRECTORY (VERIFIED DETAILS ONLY, NO FABRICATION)
+            # -------------------------------------------------------------
+            if hospitals:
+                st.markdown("### 🏥 Nearby Verified Hospital Directory")
+                hosp_labels = [f"{h['name']} ({h['distance_km']} km)" for h in hospitals]
+                curr_pid = st.session_state.get("selected_hospital_place_id", hospitals[0]["place_id"])
+                sel_idx = next((i for i, h in enumerate(hospitals) if h["place_id"] == curr_pid), 0)
+
+                selected_label = st.selectbox(
+                    "Select a discovered hospital to inspect verified details & routing:",
+                    options=hosp_labels,
+                    index=sel_idx,
+                    key="hosp_choice_select",
+                )
+                selected_hosp = hospitals[hosp_labels.index(selected_label)]
+                st.session_state["selected_hospital_place_id"] = selected_hosp["place_id"]
+
+                # Spotlight Card for Selected Hospital
+                sel_rating = (
+                    f"{selected_hosp['rating']:.1f} ★ ({selected_hosp['user_ratings_total']} reviews)"
+                    if selected_hosp.get("rating") is not None and selected_hosp.get("user_ratings_total")
+                    else (f"{selected_hosp['rating']:.1f} ★" if selected_hosp.get("rating") is not None else "Not available")
+                )
+                emerg_status_txt = (
+                    "Emergency care tagged in directory — call ahead to confirm obstetric emergency availability"
+                    if selected_hosp.get("emergency_verified") is True
+                    else "Not available (unverified — confirm maternity emergency services by calling)"
+                )
+
                 with st.container(border=True):
-                    st.markdown("<p style='font-size: 0.76rem; font-weight: 800; color: #64748b; text-transform: uppercase; margin: 0;'>👩‍⚕️ Duty Medical Specialist</p>", unsafe_allow_html=True)
-                    st.markdown(f"<p style='font-size: 1.02rem; font-weight: 700; color: #0f172a; margin: 4px 0 2px 0;'>{selected_hosp['duty_doctor']}</p>", unsafe_allow_html=True)
-                    st.markdown("<p style='font-size: 0.8rem; color: #16a34a; font-weight: 600; margin: 0;'>Active on shift • Labor Ward Open</p>", unsafe_allow_html=True)
-            
-            with info_c2:
-                with st.container(border=True):
-                    st.markdown("<p style='font-size: 0.76rem; font-weight: 800; color: #64748b; text-transform: uppercase; margin: 0;'>📞 Direct Reception Desk</p>", unsafe_allow_html=True)
-                    st.markdown(f"<p style='font-size: 1.02rem; font-weight: 700; color: #0284c7; margin: 4px 0 2px 0;'><a href='tel:{selected_hosp['phone']}' style='color: #0284c7; text-decoration: none;'>{selected_hosp['phone']}</a></p>", unsafe_allow_html=True)
-                    st.markdown("<p style='font-size: 0.8rem; color: #64748b; margin: 0;'>Direct line to Maternity Desk</p>", unsafe_allow_html=True)
-            
-            with info_c3:
-                with st.container(border=True):
-                    st.markdown("<p style='font-size: 0.76rem; font-weight: 800; color: #64748b; text-transform: uppercase; margin: 0;'>🚑 Emergency Dispatch</p>", unsafe_allow_html=True)
-                    st.markdown("<p style='font-size: 1.02rem; font-weight: 800; color: #dc2626; margin: 4px 0 2px 0;'>Dial 108 / 102</p>", unsafe_allow_html=True)
-                    st.markdown(f"<p style='font-size: 0.8rem; color: #64748b; margin: 0;'>{selected_hosp['ambulance']}</p>", unsafe_allow_html=True)
-            
-            with info_c4:
-                with st.container(border=True):
-                    st.markdown("<p style='font-size: 0.76rem; font-weight: 800; color: #64748b; text-transform: uppercase; margin: 0;'>🛏️ Hospital Capacity</p>", unsafe_allow_html=True)
-                    st.markdown(f"<p style='font-size: 1.02rem; font-weight: 700; color: #0f172a; margin: 4px 0 2px 0;'>{selected_hosp['beds']}</p>", unsafe_allow_html=True)
-                    st.markdown("<p style='font-size: 0.8rem; color: #64748b; margin: 0;'>Accredited Maternal Unit</p>", unsafe_allow_html=True)
+                    sc1, sc2 = st.columns([2.3, 1.3])
+                    with sc1:
+                        st.html(
+                            f"<div style='display:flex; gap:8px; flex-wrap:wrap; margin-bottom:6px;'>"
+                            f"<span style='background:#0284c7; color:white; font-size:0.78rem; font-weight:700; padding:3px 10px; border-radius:6px;'>{html.escape(selected_hosp['category'])}</span>"
+                            f"<span style='background:#e0f2fe; color:#0369a1; font-size:0.78rem; font-weight:700; padding:3px 10px; border-radius:6px;'>📍 {selected_hosp['distance_km']} km away</span>"
+                            f"<span style='background:#f1f5f9; color:#334155; font-size:0.78rem; font-weight:700; padding:3px 10px; border-radius:6px;'>⭐ {html.escape(sel_rating)}</span>"
+                            f"</div>"
+                            f"<h3 style='margin:0; color:#0f172a; font-family:Outfit,sans-serif; font-weight:800;'>{html.escape(selected_hosp['name'])}</h3>"
+                            f"<div style='color:#475569; font-size:0.9rem; margin-top:6px; line-height:1.55;'>"
+                            f"<div><b>Address:</b> {html.escape(selected_hosp['address'])}</div>"
+                            f"<div><b>Phone:</b> {html.escape(selected_hosp['phone'])}</div>"
+                            f"<div><b>Operating Hours:</b> {html.escape(selected_hosp['operating_hours'])}</div>"
+                            f"<div><b>Emergency / Maternity Verification:</b> {html.escape(emerg_status_txt)}</div>"
+                            f"</div>"
+                        )
+                    with sc2:
+                        call_btn_html = (
+                            f"<a href='tel:{html.escape(selected_hosp['phone'])}' style='background:#16a34a; color:white; font-weight:700; padding:10px 14px; border-radius:10px; text-decoration:none; display:block; text-align:center; font-size:0.9rem;'>📞 Call {html.escape(selected_hosp['phone'])}</a>"
+                            if selected_hosp["phone"] != "Not available"
+                            else "<div style='background:#f1f5f9; color:#64748b; font-weight:600; padding:10px 14px; border-radius:10px; text-align:center; font-size:0.86rem;'>Phone number: Not available</div>"
+                        )
+                        st.html(
+                            f"<div style='display:flex; flex-direction:column; gap:8px; margin-top:4px;'>"
+                            f"<a href='{html.escape(selected_hosp['google_maps_directions_url'])}' target='_blank' rel='noopener' style='background:#0284c7; color:white; font-weight:800; padding:11px 14px; border-radius:10px; text-decoration:none; display:block; text-align:center; font-size:0.92rem;'>🧭 Google Maps Directions</a>"
+                            f"<a href='{html.escape(selected_hosp['google_maps_place_url'])}' target='_blank' rel='noopener' style='background:#334155; color:white; font-weight:700; padding:9px 14px; border-radius:10px; text-decoration:none; display:block; text-align:center; font-size:0.88rem;'>🔍 Google Maps Place Details</a>"
+                            f"{call_btn_html}"
+                            f"</div>"
+                        )
 
-            st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
-            fac_badges = "".join([f"<span style='display: inline-block; background: #f0fdf4; color: #166534; font-size: 0.84rem; font-weight: 700; padding: 6px 14px; border-radius: 8px; border: 1px solid #bbf7d0; margin: 4px 4px 4px 0;'>✓ {fac}</span>" for fac in selected_hosp['facilities']])
-            st.markdown(f"""
-                <div>
-                    <div style="font-size: 0.88rem; font-weight: 800; color: #334155; margin-bottom: 8px;">🏥 Available Medical Facilities & Maternity Services:</div>
-                    <div style="display: flex; gap: 8px; flex-wrap: wrap;">{fac_badges}</div>
-                </div>
-            """, unsafe_allow_html=True)
+                # Full Nearby Hospital Cards (same underlying list)
+                st.markdown(f"#### All Discovered Facilities ({len(hospitals)} within {search_radius_km} km)")
+                for h in hospitals:
+                    with st.container(border=True):
+                        hc1, hc2, hc3 = st.columns([3.0, 1.3, 1.7])
+                        with hc1:
+                            st.html(
+                                f"<div style='font-weight:800; font-size:1.03rem; color:#0f172a;'>{html.escape(h['name'])} <span style='font-size:0.75rem; font-weight:700; background:#e0f2fe; color:#0369a1; padding:2px 8px; border-radius:6px;'>{html.escape(h['category'])}</span></div>"
+                                f"<div style='color:#475569; font-size:0.84rem; margin-top:3px;'><b>Address:</b> {html.escape(h['address'])}</div>"
+                                f"<div style='color:#475569; font-size:0.84rem;'><b>Phone:</b> {html.escape(h['phone'])} • <b>Hours:</b> {html.escape(h['operating_hours'])}</div>"
+                            )
+                        with hc2:
+                            h_rat = f"{h['rating']:.1f} ★" if h.get("rating") is not None else "Rating: Not available"
+                            st.html(
+                                f"<div style='color:#0284c7; font-weight:800; font-size:1.02rem;'>📍 {h['distance_km']} km</div>"
+                                f"<div style='color:#64748b; font-size:0.8rem;'>{html.escape(h_rat)}</div>"
+                            )
+                        with hc3:
+                            tel_link = (
+                                f"<a href='tel:{html.escape(h['phone'])}' style='background:#16a34a; color:white; padding:6px 10px; border-radius:8px; text-decoration:none; font-weight:700; font-size:0.8rem;'>📞 Call</a>"
+                                if h["phone"] != "Not available"
+                                else ""
+                            )
+                            st.html(
+                                f"<div style='display:flex; gap:6px; flex-wrap:wrap;'>"
+                                f"<a href='{html.escape(h['google_maps_directions_url'])}' target='_blank' rel='noopener' style='background:#0284c7; color:white; padding:6px 10px; border-radius:8px; text-decoration:none; font-weight:700; font-size:0.8rem;'>🧭 Directions</a>"
+                                f"<a href='{html.escape(h['google_maps_place_url'])}' target='_blank' rel='noopener' style='background:#475569; color:white; padding:6px 10px; border-radius:8px; text-decoration:none; font-weight:700; font-size:0.8rem;'>🔍 Details</a>"
+                                f"{tel_link}"
+                                f"</div>"
+                            )
 
-        # -------------------------------------------------------------
-        # 4. ALL HOSPITALS DIRECT GOOGLE MAPS TABLE / ACTION GRID
-        # -------------------------------------------------------------
-        st.markdown("<div style='margin-top: 20px;'></div>", unsafe_allow_html=True)
-        st.markdown("### 🗺️ All Nearby Healthcare Centers Directory")
-        
-        for h in hospitals_within_10km:
-            with st.container(border=True):
-                h_c1, h_c2, h_c3 = st.columns([3, 1.2, 1.5])
-                with h_c1:
-                    st.markdown(f"""
-                        <div style="font-weight: 800; font-size: 1.08rem; color: #0f172a;">{h['name']}</div>
-                        <div style="color: #64748b; font-size: 0.85rem;">{h['address']} • <b>Doctor:</b> {h['duty_doctor']}</div>
-                    """, unsafe_allow_html=True)
-                with h_c2:
-                    st.markdown(f"""
-                        <div style="color: #0284c7; font-weight: 800; font-size: 1.05rem;">📍 {h['distance']} km</div>
-                        <div style="color: #16a34a; font-size: 0.8rem; font-weight: 700;">~{h['eta_mins']} mins ETA</div>
-                    """, unsafe_allow_html=True)
-                with h_c3:
-                    st.markdown(f"""
-                        <div style="display: flex; gap: 6px;">
-                            <a href="{h['gmap_directions_url']}" target="_blank" style="background: #0284c7; color: white; padding: 7px 12px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 0.82rem; display: inline-block;">🗺️ Directions</a>
-                            <a href="tel:{h['phone']}" style="background: #16a34a; color: white; padding: 7px 10px; border-radius: 8px; text-decoration: none; font-weight: bold; font-size: 0.82rem; display: inline-block;">📞 Call</a>
-                        </div>
-                    """, unsafe_allow_html=True)
-
-        # Direct Emergency Call Action Buttons
-        st.markdown("<div style='margin-top: 20px;'></div>", unsafe_allow_html=True)
-        act_col1, act_col2, act_col3 = st.columns(3)
-        with act_col1:
-            st.markdown(f'<a href="tel:{selected_hosp["phone"]}" style="display:block; text-align:center; background:#16a34a; color:white; padding:12px 14px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:0.95rem; box-shadow:0 2px 6px rgba(22,163,74,0.2);">📞 Call {selected_hosp["name"][:22]}... ({selected_hosp["phone"]})</a>', unsafe_allow_html=True)
-        with act_col2:
-            st.markdown('<a href="tel:108" style="display:block; text-align:center; background:#dc2626; color:white; padding:12px 14px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:0.95rem; box-shadow:0 2px 6px rgba(220,38,38,0.2);">🚑 Call 108 Emergency Ambulance</a>', unsafe_allow_html=True)
-        with act_col3:
-            st.markdown('<a href="tel:102" style="display:block; text-align:center; background:#7c3aed; color:white; padding:12px 14px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:0.95rem; box-shadow:0 2px 6px rgba(124,58,237,0.2);">👶 Call 102 Janani Shishu Express</a>', unsafe_allow_html=True)
+                # 5. Emergency Support (explicitly distinct from individual hospital attributes)
+                st.markdown("<div style='margin-top: 16px;'></div>", unsafe_allow_html=True)
+                st.markdown("#### 🚑 National Emergency Support & Direct Calling")
+                act_c1, act_c2, act_c3 = st.columns(3)
+                with act_c1:
+                    if selected_hosp["phone"] != "Not available":
+                        st.markdown(f'<a href="tel:{html.escape(selected_hosp["phone"])}" style="display:block; text-align:center; background:#16a34a; color:white; padding:12px 14px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:0.9rem;">📞 Call Hospital ({html.escape(selected_hosp["phone"])})</a>', unsafe_allow_html=True)
+                    else:
+                        st.button("📞 Hospital Phone Not Available", disabled=True, key="btn_hosp_phone_na", use_container_width=True)
+                with act_c2:
+                    st.markdown('<a href="tel:108" style="display:block; text-align:center; background:#dc2626; color:white; padding:12px 14px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:0.9rem;">🚑 Call 108 Emergency Ambulance</a>', unsafe_allow_html=True)
+                with act_c3:
+                    st.markdown('<a href="tel:102" style="display:block; text-align:center; background:#7c3aed; color:white; padding:12px 14px; border-radius:10px; text-decoration:none; font-weight:bold; font-size:0.9rem;">👶 Call 102 Janani Shishu Express</a>', unsafe_allow_html=True)
 
     elif page == "Pregnancy Journey":
         st.markdown(f"<h1 style='color: #0b5394; font-size: 2.8rem; font-weight: 800; margin-bottom: 0.2rem;'>{_t('journey_title')}</h1>", unsafe_allow_html=True)
@@ -4678,27 +4618,27 @@ def mother_dashboard():
              
              if os.path.exists(img_path):
                  img_b64 = load_image_base64(img_path)
-                 st.markdown(f"""
-                    <div class='baby-vignette'>
-                        <img src="data:image/jpeg;base64,{img_b64}" class="baby-img">
-                    </div>
-                    <div style='text-align: center; margin-top: 15px;'>
-                        <span style='font-size: 1.5rem; font-weight: bold; color: #0b5394;'>{_t('baby_size_label')}: {data['seed']} {data['emoji']}</span>
-                    </div>
-                """, unsafe_allow_html=True)
+                 st.html(f"""
+                     <div class='baby-vignette'>
+                         <img src="data:image/jpeg;base64,{img_b64}" class="baby-img">
+                     </div>
+                     <div style='text-align: center; margin-top: 15px;'>
+                         <span style='font-size: 1.5rem; font-weight: bold; color: #0b5394;'>{_t('baby_size_label')}: {data['seed']} {data['emoji']}</span>
+                     </div>
+                 """)
              else:
                  st.warning(f"Image not found: {data['img']}")
-                 st.markdown(f"""
-                    <div style='text-align: center; padding: 40px; background: linear-gradient(135deg, #FFE4E1, #FFF0F5); border-radius: 20px;'>
-                        <span style='font-size: 5rem;'>{data['emoji']}</span>
-                        <div style='margin-top: 15px;'>
-                            <span style='font-size: 1.5rem; font-weight: bold; color: #0b5394;'>{_t('baby_size_label')}: {data['seed']} {data['emoji']}</span>
-                        </div>
-                    </div>
-                """, unsafe_allow_html=True)
+                 st.html(f"""
+                     <div style='text-align: center; padding: 40px; background: linear-gradient(135deg, #FFE4E1, #FFF0F5); border-radius: 20px;'>
+                         <span style='font-size: 5rem;'>{data['emoji']}</span>
+                         <div style='margin-top: 15px;'>
+                             <span style='font-size: 1.5rem; font-weight: bold; color: #0b5394;'>{_t('baby_size_label')}: {data['seed']} {data['emoji']}</span>
+                         </div>
+                     </div>
+                 """)
 
         with col2:
-            st.markdown(f"""
+            st.html(f"""
                 <div class="classy-card card-blue" style="margin-bottom: 15px;">
                     <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 10px;">
                         <span class="icon-badge" style="margin-bottom: 0;">👶</span>
@@ -4706,7 +4646,6 @@ def mother_dashboard():
                     </div>
                     <p style="font-size: 1.1rem; line-height: 1.6; color: #1e40af; margin: 0;">{data['dev']}</p>
                 </div>
-                
                 <div class="classy-card card-emerald">
                     <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 10px;">
                         <span class="icon-badge" style="margin-bottom: 0;">🌟</span>
@@ -4714,7 +4653,7 @@ def mother_dashboard():
                     </div>
                     <p style="font-size: 1.1rem; font-style: italic; color: #065f46; margin: 0;">{data['tip']}</p>
                 </div>
-            """, unsafe_allow_html=True)
+            """)
             
         st.info("💡 Pro Tip: Your baby's development is unique. Always follow the advice of your doctor and ASHA worker.")
 
@@ -4724,7 +4663,7 @@ def mother_dashboard():
         import textwrap
 
         def render_html(html_str):
-            st.markdown(textwrap.dedent(html_str).strip(), unsafe_allow_html=True)
+            st.html(textwrap.dedent(html_str).strip())
 
         mother_id = st.session_state.get('unique_id', 'Unknown')
         
@@ -4801,22 +4740,6 @@ def mother_dashboard():
                 st.markdown("<br>", unsafe_allow_html=True)
                 
                 st.video("assets/ex_side_lunges.mp4", format="video/mp4")
-                st.image("assets/ex_butterfly.png", use_container_width=True)
-                st.markdown(f"**{_t('ex_butterfly')}**\n{_t('expl_butterfly')}")
-                st.markdown("<br>", unsafe_allow_html=True)
-                
-                st.image("assets/ex_duck_walk.png", use_container_width=True)
-                st.markdown(f"**{_t('ex_duck_walk')}**\n{_t('expl_duck_walk')}")
-                st.markdown("<br>", unsafe_allow_html=True)
-                
-                st.image("assets/ex_squats.png", use_container_width=True)
-                st.markdown(f"**{_t('ex_squats')}**\n{_t('expl_squats')}")
-            with lib_col2:
-                st.image("assets/ex_hip_rotation.png", use_container_width=True)
-                st.markdown(f"**{_t('ex_hip_rotation')}**\n{_t('expl_hip_rotation')}")
-                st.markdown("<br>", unsafe_allow_html=True)
-                
-                st.image("assets/ex_side_lunges.png", use_container_width=True)
                 st.markdown(f"**{_t('ex_side_lunges')}**\n{_t('expl_side_lunges')}")
         
         # Progress Tracker
@@ -4935,7 +4858,6 @@ def mother_dashboard():
                         {trimester_badge}
                     </span>
                 </div>
-                
                 <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin: 12px 0 8px 0;">
                     <div style="background: {t1_bg}; color: {t1_col}; padding: 6px 8px; border-radius: 8px; text-align: center; font-size: 0.74rem; font-weight: 700;">
                         1st Trimester {t1_done}
@@ -4947,7 +4869,6 @@ def mother_dashboard():
                         3rd Trimester {t3_done}
                     </div>
                 </div>
-                
                 <div style="background: #e2e8f0; border-radius: 10px; height: 10px; overflow: hidden; margin: 10px 0;">
                     <div style="background: linear-gradient(90deg, #9333ea, #ec4899); width: {progress_pct}%; height: 100%; border-radius: 10px;"></div>
                 </div>
@@ -4956,7 +4877,6 @@ def mother_dashboard():
                     <span>{progress_pct}% Completed</span>
                     <span>Due Date (Week 40)</span>
                 </div>
-                
                 <p style="margin: 12px 0 0 0; font-size: 0.86rem; color: #475569; line-height: 1.45;">
                     💡 <b>Stage Guidance:</b> {trimester_desc}
                 </p>
@@ -5129,287 +5049,6 @@ def mother_dashboard():
             st.markdown("---")
 
         # -------------------------------------------------------------
-        # 4. EXERCISE CATEGORY TABS & RECOMMENDED EXERCISES
-        # -------------------------------------------------------------
-        render_html("""
-        <div style="margin-bottom: 12px;">
-            <h2 style="font-family: 'Outfit', sans-serif; color: #1e1b4b; font-weight: 800; font-size: 1.65rem; margin: 0;">
-                ✨ Recommended Prenatal Exercises
-            </h2>
-            <p style="color: #64748b; font-size: 0.92rem; margin: 3px 0 0 0;">
-                Filter by movement type. Each activity is carefully selected for maternal safety, flexibility, and gentle strength.
-            </p>
-        </div>
-        """)
-
-        cat_tab_all, cat_tab_walk, cat_tab_stretch, cat_tab_breath, cat_tab_pelvic, cat_tab_strength, cat_tab_relax = st.tabs([
-            "🌟 All Exercises",
-            "🚶‍♀️ Walking",
-            "🧘‍♀️ Stretching",
-            "🫁 Breathing",
-            "🌸 Pelvic Floor",
-            "💪 Strength",
-            "🌙 Relaxation"
-        ])
-
-        # Comprehensive Database of Maternal Exercises
-        exercises_dataset = [
-            {
-                "id": "ex_butterfly",
-                "name": "Butterfly Pose (Bhadrasana)",
-                "category": "Stretching",
-                "asset": "assets/ex_butterfly.png",
-                "emoji": "🦋",
-                "benefit": "Opens inner thighs and pelvic groin, improves hip joint flexibility, and gently relieves low-back fatigue.",
-                "duration": "5–8 Mins",
-                "duration_sec": 360,
-                "intensity": "Gentle",
-                "intensity_color": "#16a34a",
-                "intensity_bg": "#dcfce7",
-                "trimester": "Trimesters 1, 2, 3",
-                "steps": [
-                    "Sit straight on a yoga mat or folded blanket with spine erect.",
-                    "Bend your knees and bring the soles of your feet together in front of you.",
-                    "Clasp your hands around your toes or ankles.",
-                    "Gently flutter your knees up and down like butterfly wings for 20-30 seconds.",
-                    "Take slow deep breaths, pausing to rest between flutter sets."
-                ]
-            },
-            {
-                "id": "ex_pelvic_kegels",
-                "name": "Pelvic Floor Lifts (Kegels)",
-                "category": "Pelvic Floor",
-                "asset": None,
-                "emoji": "🌸",
-                "benefit": "Strengthens muscles supporting the bladder, uterus, and bowels; eases delivery recovery and prevents incontinence.",
-                "duration": "5 Mins",
-                "duration_sec": 300,
-                "intensity": "Gentle",
-                "intensity_color": "#7c3aed",
-                "intensity_bg": "#ede9fe",
-                "trimester": "Trimesters 1, 2, 3",
-                "steps": [
-                    "Sit comfortably or lie on your left side with knees slightly bent.",
-                    "Identify your pelvic floor muscles (the muscles used to stop the flow of urine).",
-                    "Contract and gently lift these muscles inward and upward.",
-                    "Hold the contraction for 4–5 seconds while breathing smoothly (do not hold breath).",
-                    "Release completely for 5 seconds. Repeat for 10-12 controlled repetitions."
-                ]
-            },
-            {
-                "id": "ex_walking",
-                "name": "Brisk Prenatal Nature Walk",
-                "category": "Walking",
-                "asset": None,
-                "emoji": "🚶‍♀️",
-                "benefit": "Maintains cardiovascular fitness, enhances stamina, regulates blood sugar levels, and uplifts mood naturally.",
-                "duration": "15–20 Mins",
-                "duration_sec": 1000,
-                "intensity": "Light",
-                "intensity_color": "#0284c7",
-                "intensity_bg": "#e0f2fe",
-                "trimester": "Trimesters 1, 2, 3",
-                "steps": [
-                    "Wear well-cushioned walking shoes and comfortable cotton clothing.",
-                    "Start with a 3-minute slow warm-up stroll to awaken muscles.",
-                    "Maintain an upright posture with shoulders relaxed and arms swinging naturally.",
-                    "Keep a conversational pace (you should be able to speak full sentences without gasping).",
-                    "Finish with 2 minutes of gentle cooling-down stroll and sip water."
-                ]
-            },
-            {
-                "id": "ex_cat_cow",
-                "name": "Cat-Cow Spine Release (Marjaryasana)",
-                "category": "Stretching",
-                "asset": None,
-                "emoji": "🐈",
-                "benefit": "Stretches and mobilizes the spine, eases lower-back tension, and encourages baby into an optimal anterior position.",
-                "duration": "6–10 Mins",
-                "duration_sec": 480,
-                "intensity": "Gentle",
-                "intensity_color": "#16a34a",
-                "intensity_bg": "#dcfce7",
-                "trimester": "Trimesters 1, 2, 3",
-                "steps": [
-                    "Come onto all fours on a padded mat with wrists under shoulders and knees under hips.",
-                    "Inhale gently: let belly soften slightly toward floor, lift chest and gaze forward (Cow Pose).",
-                    "Exhale smoothly: round your spine toward the ceiling, tuck chin toward chest (Cat Pose).",
-                    "Flow smoothly between both poses for 8 to 10 rhythmic breath cycles."
-                ]
-            },
-            {
-                "id": "ex_diaphragm_breath",
-                "name": "Deep Belly Breathing (Pranayama)",
-                "category": "Breathing",
-                "asset": None,
-                "emoji": "🫁",
-                "benefit": "Maximizes oxygen delivery to baby, lowers maternal blood pressure, and calms labor anxiety.",
-                "duration": "5–8 Mins",
-                "duration_sec": 360,
-                "intensity": "Gentle",
-                "intensity_color": "#059669",
-                "intensity_bg": "#d1fae5",
-                "trimester": "Trimesters 1, 2, 3",
-                "steps": [
-                    "Sit comfortably in a chair or crossed-legged with a cushion supporting your hips.",
-                    "Place one hand on your heart and one hand on your pregnant belly.",
-                    "Inhale slowly through your nose for 4 counts, feeling your belly gently expand.",
-                    "Exhale softly through your mouth for 6 counts, releasing all body tension.",
-                    "Continue for 10-15 peaceful cycles."
-                ]
-            },
-            {
-                "id": "ex_squats",
-                "name": "Supported Prenatal Squats (Malasana)",
-                "category": "Strength",
-                "asset": "assets/ex_squats.png",
-                "emoji": "🧘‍♀️",
-                "benefit": "Strengthens quadriceps, glutes, and pelvic floor; widens pelvic outlet for smoother labor.",
-                "duration": "5–8 Mins",
-                "duration_sec": 400,
-                "intensity": "Moderate",
-                "intensity_color": "#d97706",
-                "intensity_bg": "#fef3c7",
-                "trimester": "Trimesters 1, 2, 3",
-                "steps": [
-                    "Stand facing a sturdy chair or wall with feet shoulder-width apart, toes pointed slightly outward.",
-                    "Hold the chair back for balance and support.",
-                    "Bend your knees and lower into a gentle squat, keeping back straight and heels on the floor.",
-                    "Pause at a comfortable depth for 2–3 seconds.",
-                    "Press through your heels to stand back up smoothly. Repeat for 8–10 reps."
-                ]
-            },
-            {
-                "id": "ex_hip_rotation",
-                "name": "Prenatal Hip Rotations & Circles",
-                "category": "Stretching",
-                "asset": "assets/ex_hip_rotation.png",
-                "emoji": "🔄",
-                "benefit": "Improves circulation in pelvic basin, relieves sciatic nerve pressure, and loosens tight lower back.",
-                "duration": "5 Mins",
-                "duration_sec": 300,
-                "intensity": "Gentle",
-                "intensity_color": "#16a34a",
-                "intensity_bg": "#dcfce7",
-                "trimester": "Trimesters 1, 2, 3",
-                "steps": [
-                    "Stand upright with feet wider than hips and hands placed comfortably on hips.",
-                    "Slowly rotate your hips in wide, smooth clockwise circles for 8 rotations.",
-                    "Reverse direction and make 8 counter-clockwise circles.",
-                    "Keep knees soft and breath continuous throughout."
-                ]
-            },
-            {
-                "id": "ex_side_lunges",
-                "name": "Gentle Side Lunges",
-                "category": "Strength",
-                "asset": "assets/ex_side_lunges.png",
-                "emoji": "🦵",
-                "benefit": "Strengthens leg adductors, stabilizes the pelvis, and prevents gestational hip imbalances.",
-                "duration": "6–8 Mins",
-                "duration_sec": 420,
-                "intensity": "Moderate",
-                "intensity_color": "#d97706",
-                "intensity_bg": "#fef3c7",
-                "trimester": "Trimesters 1, 2",
-                "steps": [
-                    "Stand with feet wide apart and hands resting on thighs or holding a chair.",
-                    "Shift weight to the right leg and bend right knee into a gentle side lunge.",
-                    "Ensure right knee does not go past your toes; keep left leg straight.",
-                    "Hold for 2 seconds, return to center, and repeat on the left side. Do 6-8 reps per side."
-                ]
-            },
-            {
-                "id": "ex_side_rest",
-                "name": "Side-Lying Rest & Guided Relaxation",
-                "category": "Relaxation",
-                "asset": None,
-                "emoji": "🌙",
-                "benefit": "Optimizes maternal-fetal circulation via the vena cava, reduces ankle swelling, and promotes tranquil sleep.",
-                "duration": "10–15 Mins",
-                "duration_sec": 600,
-                "intensity": "Gentle",
-                "intensity_color": "#7c3aed",
-                "intensity_bg": "#ede9fe",
-                "trimester": "Trimesters 1, 2, 3",
-                "steps": [
-                    "Lie on your left side on a comfortable bed or yoga mat.",
-                    "Place a soft pillow between your knees and another supporting your belly and head.",
-                    "Close your eyes, relax your jaw, shoulders, and hips completely.",
-                    "Focus your mind on the gentle rhythmic heartbeat and love for your growing baby."
-                ]
-            }
-        ]
-
-        def render_exercise_grid(category_filter=None):
-            filtered_exercises = exercises_dataset if not category_filter else [e for e in exercises_dataset if e['category'] == category_filter]
-            
-            cols = st.columns(3)
-            for idx, ex in enumerate(filtered_exercises):
-                with cols[idx % 3]:
-                    if ex.get('asset') and os.path.exists(ex['asset']):
-                        b64 = load_image_base64(ex['asset'])
-                        img_html = f'<img src="data:image/png;base64,{b64}" style="width: 100%; height: 140px; object-fit: cover; border-radius: 12px; margin-bottom: 12px;">'
-                    else:
-                        img_html = f'<div style="width: 100%; height: 120px; background: linear-gradient(135deg, #fdf4ff 0%, #ede9fe 100%); border-radius: 12px; display: flex; align-items: center; justify-content: center; font-size: 3.2rem; margin-bottom: 12px;">{ex["emoji"]}</div>'
-
-                    render_html(f"""
-                    <div style="background: #ffffff; border: 1.5px solid #e2e8f0; border-radius: 16px; padding: 16px; box-shadow: 0 4px 14px rgba(0,0,0,0.03); margin-bottom: 16px; display: flex; flex-direction: column; justify-content: space-between; height: calc(100% - 16px);">
-                        <div>
-                            {img_html}
-                            <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px;">
-                                <span style="background: #f1f5f9; color: #475569; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 0.72rem;">
-                                    {ex['category']}
-                                </span>
-                                <span style="background: {ex['intensity_bg']}; color: {ex['intensity_color']}; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 0.72rem;">
-                                    ● {ex['intensity']}
-                                </span>
-                            </div>
-                            <h4 style="margin: 4px 0 6px 0; color: #0f172a; font-family: 'Outfit', sans-serif; font-weight: 800; font-size: 1.05rem;">
-                                {ex['name']}
-                            </h4>
-                            <p style="color: #64748b; font-size: 0.83rem; line-height: 1.45; margin: 0 0 10px 0; min-height: 48px;">
-                                {ex['benefit']}
-                            </p>
-                            <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.76rem; color: #64748b; font-weight: 600; padding: 6px 0; border-top: 1px dashed #e2e8f0; margin-bottom: 10px;">
-                                <span>⏱️ {ex['duration']}</span>
-                                <span>🌸 {ex['trimester']}</span>
-                            </div>
-                        </div>
-                    </div>
-                    """)
-                    
-                    btn_c1, btn_c2 = st.columns([1, 1])
-                    with btn_c1:
-                        if st.button("▶️ Start", key=f"btn_start_{ex['id']}_{category_filter or 'all'}", use_container_width=True, type="primary"):
-                            st.session_state["active_workout"] = ex
-                            st.rerun()
-                    with btn_c2:
-                        if st.button("✅ Done", key=f"btn_done_{ex['id']}_{category_filter or 'all'}", use_container_width=True):
-                            if mother_id != 'Unknown':
-                                log_exercise(mother_id, ex['name'])
-                            st.success(f"Logged {ex['name']}!")
-                            time.sleep(0.8)
-                            st.rerun()
-
-        with cat_tab_all:
-            render_exercise_grid(None)
-        with cat_tab_walk:
-            render_exercise_grid("Walking")
-        with cat_tab_stretch:
-            render_exercise_grid("Stretching")
-        with cat_tab_breath:
-            render_exercise_grid("Breathing")
-        with cat_tab_pelvic:
-            render_exercise_grid("Pelvic Floor")
-        with cat_tab_strength:
-            render_exercise_grid("Strength")
-        with cat_tab_relax:
-            render_exercise_grid("Relaxation")
-
-        render_html("<div style='margin-top: 28px;'></div>")
-
-        # -------------------------------------------------------------
         # 5. WEEKLY EXERCISE PLAN (MONDAY - SUNDAY SCHEDULE)
         # -------------------------------------------------------------
         render_html("""
@@ -5544,7 +5183,6 @@ def mother_dashboard():
                     <div style="font-size: 0.8rem; font-weight: 700; color: #475569;">Wellness Tier</div>
                 </div>
             </div>
-            
             <div style="margin-top: 8px;">
                 <div style="display: flex; justify-content: space-between; font-size: 0.84rem; font-weight: 700; color: #334155; margin-bottom: 6px;">
                     <span>Weekly Target Completion</span>
@@ -5653,7 +5291,6 @@ def mother_dashboard():
                     <p style="margin: 0 0 12px 0; color: #7f1d1d; font-size: 0.92rem; line-height: 1.5; font-weight: 600;">
                         If you experience any of the following warning signs, stop all activity, sit or lie on your left side, and immediately contact your doctor, ASHA worker, or emergency services:
                     </p>
-                    
                     <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; margin-bottom: 16px;">
                         <div style="background: rgba(255,255,255,0.85); border-radius: 10px; padding: 8px 12px; border: 1px solid #fca5a5; font-size: 0.86rem; color: #991b1b; font-weight: 600;">
                             🩸 Any vaginal bleeding or fluid leakage
@@ -5855,53 +5492,110 @@ def mother_dashboard():
             """, unsafe_allow_html=True)
 
     elif page == "AI Health Assistant":
-        st.markdown(f"""
-        <div style="background: linear-gradient(135deg, #e0c3fc 0%, #8ec5fc 100%); padding: 25px; border-radius: 15px; margin-bottom: 25px; color: #333; box-shadow: 0 4px 15px rgba(142,197,252,0.3);">
-            <h1 style="margin:0; font-size: 2rem; display: flex; align-items: center; gap: 10px;">🤖 AI Health Assistant</h1>
-            <p style="margin: 5px 0 0 0; font-size: 1.1rem; opacity: 0.9;">Your 24/7 personal pregnancy guide with Local LM Studio & Voice Interaction.</p>
-        </div>
-        """, unsafe_allow_html=True)
+        mother_id = str(st.session_state.get('unique_id', '') or '').strip()
+        mother_name = str(st.session_state.get('mother_name', '') or '').strip()
+        chat_scope = mother_id or "guest"
+        chat_hist_key = f"ai_messages_{chat_scope}"
+        audio_cache_key = f"ai_audio_cache_{chat_scope}"
+        audio_idx_key = f"ai_active_audio_idx_{chat_scope}"
+        voice_hash_key = f"ai_voice_hash_{chat_scope}"
 
-        # Initialize LM Studio Client and AI Services
+        gemini_client = GeminiChatClient()
         lm_client = LMStudioClient(
             base_url=st.session_state.get('lm_studio_url', config.LM_STUDIO_BASE_URL),
             chat_endpoint=st.session_state.get('lm_studio_chat_endpoint', getattr(config, 'LM_STUDIO_CHAT_ENDPOINT', None)),
             default_model=st.session_state.get('lm_studio_model', config.LM_STUDIO_MODEL)
         )
-        ai_svc = AIService(client=lm_client)
+        provider_options = {
+            "Auto (Gemini Cloud -> Local Fallback)": "auto",
+            "Gemini Cloud AI": "gemini",
+            "LM Studio (Local)": "lm_studio",
+        }
+        selected_provider_label = st.session_state.get('ai_provider_label', "Auto (Gemini Cloud -> Local Fallback)")
+        provider_pref = provider_options.get(selected_provider_label, "auto")
+
+        ai_svc = AIService(client=lm_client, gemini_client=gemini_client, provider=provider_pref)
         voice_svc = VoiceService()
         tts_svc = TTSService()
 
-        # Check LM Studio connectivity
-        conn_status = lm_client.check_connection(timeout=1.5)
-        is_lm_online = conn_status.get("online", False)
+        st.html("""
+        <div style="background: linear-gradient(135deg, #ede9fe 0%, #dbeafe 100%); padding: 22px 26px; border-radius: 16px; margin-bottom: 18px; border: 1.5px solid #c7d2fe;">
+            <h1 style="margin:0; font-size: 1.95rem; color: #0f172a; font-family: 'Outfit', sans-serif; font-weight: 800;">🤖 AI Maternal Health Assistant</h1>
+            <p style="margin: 6px 0 0 0; font-size: 0.98rem; color: #334155;">Natural multi-turn pregnancy, nutrition, checkup, postpartum, and safety guidance in your preferred language.</p>
+        </div>
+        """)
 
-        # Render status banner
-        if is_lm_online:
-            st.markdown(f"""
-            <div style="background: #e8f5e9; border: 1px solid #a5d6a7; color: #1b5e20; padding: 12px 18px; border-radius: 10px; margin-bottom: 20px; display: flex; align-items: center; justify-content: space-between;">
-                <div>
-                    <strong>🟢 LM Studio Active</strong> — Model: <code>{conn_status.get('active_model', 'local-model')}</code> &nbsp;|&nbsp; Server: <code>{lm_client.base_url}</code> &nbsp;|&nbsp; Endpoint: <code>{lm_client.chat_endpoint}</code>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+        # Check cloud Gemini & local LM Studio provider readiness cleanly (never logging secrets)
+        prov_stat = ai_svc.get_provider_status(provider_pref)
+        gem_online = prov_stat["gemini_online"]
+        lm_online = prov_stat["lm_studio_online"]
+        gem_model_name = html.escape(str(prov_stat.get("gemini_model") or "gemini-3.8-flash"))
+
+        if provider_pref == "gemini" and gem_online:
+            status_bg, status_border, status_fg = "#ecfdf5", "#86efac", "#166534"
+            status_txt = f"🟢 Gemini Cloud AI Ready — Model: <code>{gem_model_name}</code>"
+        elif provider_pref == "lm_studio" and lm_online:
+            status_bg, status_border, status_fg = "#ecfdf5", "#86efac", "#166534"
+            status_txt = f"🟢 LM Studio Local Active — Model: <code>{html.escape(str(prov_stat.get('lm_studio_model') or 'local-model'))}</code>"
+        elif provider_pref == "auto" and gem_online:
+            status_bg, status_border, status_fg = "#ecfdf5", "#86efac", "#166534"
+            local_note = f" • Local Backup Ready ({html.escape(str(prov_stat.get('lm_studio_model') or ''))})" if lm_online else ""
+            status_txt = f"🟢 Primary Cloud AI Ready — <code>{gem_model_name}</code>{local_note}"
+        elif provider_pref == "auto" and lm_online:
+            status_bg, status_border, status_fg = "#ecfdf5", "#86efac", "#166534"
+            status_txt = f"🟢 LM Studio Active — Model: <code>{html.escape(str(prov_stat.get('lm_studio_model') or 'local-model'))}</code> (Cloud Gemini key unavailable)"
         else:
-            st.markdown(f"""
-            <div style="background: #fff8e1; border: 1px solid #ffe082; color: #b78103; padding: 14px 18px; border-radius: 10px; margin-bottom: 20px;">
-                <div style="font-weight: bold; font-size: 1rem; margin-bottom: 4px;">🟡 LM Studio Offline — Using Local Rule-Based Engine</div>
-                <div style="font-size: 0.9rem; color: #5d4037; line-height: 1.5;">
-                    The assistant is currently operating in offline fallback mode. To enable your local LLM:
-                    <ol style="margin: 6px 0 0 18px; padding: 0;">
-                        <li>Open <strong>LM Studio</strong>.</li>
-                        <li>Load your desired LLM model (e.g. <i>qwen2.5-7b-instruct, Llama 3, Mistral</i>).</li>
-                        <li>Click the <strong>Local Server</strong> tab on the left and click <strong>Start Server</strong> (default port 1234).</li>
-                    </ol>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
+            status_bg, status_border, status_fg = "#fffbeb", "#fde68a", "#92400e"
+            status_txt = f"🟡 Offline Educational Mode — {html.escape(str(prov_stat.get('gemini_message') or 'No active LLM provider; using local educational guidance.'))}"
 
-        # Expandable LM Studio Settings
-        with st.expander("⚙️ LM Studio Connection Settings", expanded=False):
+        st.html(
+            f"<div style='background:{status_bg}; border:1px solid {status_border}; color:{status_fg}; "
+            f"padding:10px 16px; border-radius:10px; margin-bottom:14px; font-size:0.9rem; font-weight:600;'>"
+            f"{status_txt}</div>"
+        )
+
+        # Toolbar: Provider selector, Language selector, Consent toggle, New Conversation
+        tb1, tb2, tb3, tb4 = st.columns([1.8, 1.3, 1.8, 1.1])
+        with tb1:
+            chosen_prov_label = st.selectbox(
+                "AI Provider",
+                options=list(provider_options.keys()),
+                index=list(provider_options.keys()).index(selected_provider_label) if selected_provider_label in provider_options else 0,
+                key="ai_provider_label",
+            )
+            provider_pref = provider_options[chosen_prov_label]
+        with tb2:
+            cur_app_lang = st.session_state.get('language', 'English')
+            default_lang_idx = list(SUPPORTED_CHAT_LANGUAGES).index(cur_app_lang) if cur_app_lang in SUPPORTED_CHAT_LANGUAGES else 0
+            chat_lang = st.selectbox(
+                "Preferred Language",
+                options=list(SUPPORTED_CHAT_LANGUAGES),
+                index=default_lang_idx,
+                key=f"ai_chat_lang_{chat_scope}",
+            )
+        with tb3:
+            st.markdown("<div style='height: 24px;'></div>", unsafe_allow_html=True)
+            consent_granted = st.checkbox(
+                "Share my pregnancy profile & health logs",
+                value=True,
+                key=f"ai_ctx_consent_{chat_scope}",
+                help="Controls whether your trimester, logged symptoms, and appointment info from your account are shared with the assistant.",
+            )
+        with tb4:
+            st.markdown("<div style='height: 22px;'></div>", unsafe_allow_html=True)
+            if st.button("✨ New Chat", key=f"btn_clear_chat_{chat_scope}", use_container_width=True):
+                st.session_state.pop(chat_hist_key, None)
+                st.session_state.pop(audio_cache_key, None)
+                st.session_state.pop(audio_idx_key, None)
+                st.session_state.pop(voice_hash_key, None)
+                st.rerun()
+
+        # Expandable Provider & LM Studio Settings
+        with st.expander("⚙️ AI Provider & Local LM Studio Settings", expanded=False):
+            st.caption(
+                f"Cloud AI: Gemini (`GEMINI_CHAT_MODEL` = `{prov_stat.get('gemini_model')}`) — "
+                f"API Key: {'Configured in server environment' if gem_online else 'Not configured / cooling down'}"
+            )
             cfg_col1, cfg_col2, cfg_col3 = st.columns([2, 2, 2])
             with cfg_col1:
                 new_url = st.text_input("LM Studio Base URL", value=st.session_state.get('lm_studio_url', config.LM_STUDIO_BASE_URL))
@@ -5909,8 +5603,8 @@ def mother_dashboard():
                 default_endpoint = st.session_state.get('lm_studio_chat_endpoint', getattr(config, 'LM_STUDIO_CHAT_ENDPOINT', f"{config.LM_STUDIO_BASE_URL}/chat/completions"))
                 new_endpoint = st.text_input("Chat Completions Endpoint", value=default_endpoint)
             with cfg_col3:
-                new_model = st.text_input("Model ID", value=st.session_state.get('lm_studio_model', config.LM_STUDIO_MODEL), placeholder="e.g. qwen2.5-7b-instruct")
-            
+                new_model = st.text_input("LM Studio Model ID", value=st.session_state.get('lm_studio_model', config.LM_STUDIO_MODEL), placeholder="e.g. qwen2.5-7b-instruct")
+
             if st.button("Apply & Test LM Studio Connection", use_container_width=True):
                 st.session_state['lm_studio_url'] = new_url.strip()
                 st.session_state['lm_studio_chat_endpoint'] = new_endpoint.strip()
@@ -5927,148 +5621,193 @@ def mother_dashboard():
                     st.toast(f"⚠️ {test_check['message']}", icon="🟡")
                 st.rerun()
 
-        # Initialize chat history
-        if "messages" not in st.session_state:
-            st.session_state.messages = []
-            greeting = "Namaste! I am your MAATRI AI Assistant. How can I help you with your pregnancy journey today?"
-            current_lang = st.session_state.get('language', 'English')
-            if current_lang != "English":
-                greeting = ai_svc.translate_text(greeting, current_lang)
-            st.session_state.messages.append({"role": "assistant", "content": greeting})
+        # Initialize isolated per-patient conversation history
+        if chat_hist_key not in st.session_state:
+            greeting = (
+                "Namaste! I am your MAATRI AI Maternal Health Assistant. "
+                "Ask me anything about your pregnancy stages, symptoms, nutrition, checkups, medicines (general safety), or postpartum & baby care."
+            )
+            if chat_lang != "English":
+                greeting = ai_svc.translate_text(greeting, chat_lang)
+            st.session_state[chat_hist_key] = [{"role": "assistant", "content": greeting}]
+
+        def _collect_consented_patient_context() -> dict:
+            """Read only the currently authenticated patient's explicit context when consented."""
+            if not consent_granted or not mother_id:
+                return {"consent_granted": False}
+
+            ctx = {"consent_granted": True}
+            if mother_name:
+                ctx["mother_name"] = mother_name
+            try:
+                conn = database.get_connection()
+                c = conn.cursor()
+                c.execute("SELECT preg_month FROM users WHERE role='Mother' AND unique_id=?", (mother_id,))
+                u_row = c.fetchone()
+                if u_row and u_row[0] is not None:
+                    pm = int(u_row[0])
+                    if pm >= 1:
+                        ctx["pregnancy_week"] = pm * 4
+                        ctx["trimester"] = "1st Trimester" if pm <= 3 else ("2nd Trimester" if pm <= 6 else "3rd Trimester")
+                c.execute(
+                    "SELECT risk_level, symptoms FROM daily_logs WHERE user_id=? ORDER BY date DESC LIMIT 1",
+                    (mother_id,),
+                )
+                log_row = c.fetchone()
+                if log_row:
+                    ctx["risk_level"] = log_row[0] or "Normal"
+                    if log_row[1]:
+                        ctx["reported_symptoms"] = log_row[1]
+                conn.close()
+            except Exception:
+                pass
+
+            try:
+                rems = database.get_patient_prescription_reminders(mother_id)
+                if rems:
+                    med_names = [r.get("medicine_name") for r in rems if r.get("medicine_name")]
+                    if med_names:
+                        ctx["active_medications"] = ", ".join(med_names[:8])
+            except Exception:
+                pass
+
+            try:
+                from sih_extensions.appointment_service import AppointmentService
+                appts = AppointmentService().list_patient_appointments(mother_id)
+                if appts:
+                    next_a = next((a for a in appts if a.get("status") in ("Scheduled", "Confirmed")), None)
+                    if next_a:
+                        ctx["upcoming_appointment"] = f"{next_a.get('facility_name', 'Clinic')} on {next_a.get('appointment_date', '')} ({next_a.get('appointment_type', 'ANC')})"
+            except Exception:
+                pass
+
+            return ctx
 
         # Unified query execution handler
         def execute_user_query(query_text: str):
-            if not query_text or not query_text.strip():
+            clean_q = (query_text or "").strip()
+            if not clean_q:
                 return
-            
-            # 1. Append user message to state
-            st.session_state.messages.append({"role": "user", "content": query_text.strip()})
 
-            # 2. Fetch patient context from DB
-            mother_id = st.session_state.get('unique_id', 'Unknown')
-            mother_name = st.session_state.get('mother_name', '')
-            risk_level = "Normal"
-            if mother_id != 'Unknown':
-                try:
-                    conn = sqlite3.connect("maatrisuraksha.db")
-                    c = conn.cursor()
-                    c.execute("SELECT risk_level FROM daily_logs WHERE user_id=? ORDER BY date DESC LIMIT 1", (mother_id,))
-                    latest_log = c.fetchone()
-                    conn.close()
-                    if latest_log:
-                        risk_level = latest_log[0]
-                except Exception:
-                    pass
+            history_before = list(st.session_state[chat_hist_key])
+            st.session_state[chat_hist_key].append({"role": "user", "content": clean_q})
 
-            user_ctx = {"risk_level": risk_level, "mother_name": mother_name}
-            active_lang = st.session_state.get('language', 'English')
+            user_ctx = _collect_consented_patient_context()
+            with st.spinner("Reviewing your question with maternal safety safeguards..."):
+                result = ai_svc.process_message(
+                    prompt=clean_q,
+                    chat_history=history_before,
+                    user_context=user_ctx,
+                    language_name=chat_lang,
+                    custom_model=st.session_state.get('lm_studio_model'),
+                    provider_preference=provider_pref,
+                )
 
-            # 3. Call AI Service (unified pipeline for text and voice)
-            result = ai_svc.process_message(
-                prompt=query_text,
-                chat_history=st.session_state.messages[:-1],
-                user_context=user_ctx,
-                language_name=active_lang,
-                custom_model=st.session_state.get('lm_studio_model')
-            )
-
-            # 4. Append assistant response
-            st.session_state.messages.append({
+            st.session_state[chat_hist_key].append({
                 "role": "assistant",
                 "content": result["response"],
                 "source": result["source"],
+                "model": result.get("model"),
                 "is_emergency": result["is_emergency"],
-                "diagnostic": result.get("diagnostic", "")
+                "detected_language": result.get("detected_language", chat_lang),
+                "error_notice": result.get("error_notice"),
             })
 
-        # Display chat messages and voice output controls
-        for idx, message in enumerate(st.session_state.messages):
+        # Display isolated chat messages cleanly
+        messages_list = st.session_state[chat_hist_key]
+        for idx, message in enumerate(messages_list):
             role = message.get("role", "assistant")
             with st.chat_message(role, avatar="🤖" if role == "assistant" else "👤"):
-                st.markdown(message["content"])
+                if message.get("is_emergency"):
+                    st.error(message["content"])
+                else:
+                    st.markdown(message["content"])
 
-                # Voice output controls for assistant responses
+                if message.get("error_notice") and message.get("source") == "fallback":
+                    st.caption(f"⚠️ Cloud/Local AI notice: {message['error_notice']} — Answered via offline educational fallback.")
+
                 if role == "assistant":
-                    col_listen, col_stop, col_diag = st.columns([1, 1, 4])
-                    is_currently_playing = (st.session_state.get('active_audio_idx') == idx)
+                    col_listen, col_stop, col_diag = st.columns([1.1, 1.0, 3.9])
+                    is_currently_playing = (st.session_state.get(audio_idx_key) == idx)
 
                     with col_listen:
                         btn_label = "🔊 Listen" if not is_currently_playing else "🔄 Replay"
-                        if st.button(btn_label, key=f"btn_play_{idx}", use_container_width=True):
-                            st.session_state['active_audio_idx'] = idx
+                        if st.button(btn_label, key=f"btn_play_{chat_scope}_{idx}", use_container_width=True):
+                            st.session_state[audio_idx_key] = idx
                             st.rerun()
 
                     with col_stop:
                         if is_currently_playing:
-                            if st.button("⏹ Stop", key=f"btn_stop_{idx}", use_container_width=True):
-                                st.session_state['active_audio_idx'] = None
+                            if st.button("⏹ Stop", key=f"btn_stop_{chat_scope}_{idx}", use_container_width=True):
+                                st.session_state[audio_idx_key] = None
                                 st.rerun()
 
                     with col_diag:
                         src = message.get("source")
-                        if src == "lm_studio":
-                            st.caption("⚡ Powered by LM Studio Local Model")
+                        m_name = message.get("model")
+                        if src == "gemini":
+                            st.caption(f"✨ Gemini Cloud AI ({m_name or 'gemini'}) • General Educational Info")
+                        elif src == "lm_studio":
+                            st.caption(f"⚡ LM Studio ({m_name or 'local'}) • General Educational Info")
                         elif src == "emergency_override":
-                            st.caption("🚨 Medical Emergency Interceptor")
+                            st.caption("🚨 Emergency Safety Escalation — Seek Immediate Clinical Care")
                         elif src == "fallback":
-                            st.caption("ℹ️ Local Knowledge Base")
+                            st.caption("ℹ️ Offline Maternal Educational Guidance")
 
-                    # If this message is active for playback, synthesize or play cached audio
                     if is_currently_playing:
-                        cached_audio = st.session_state.get('audio_cache', {}).get(idx)
+                        audio_cache = st.session_state.setdefault(audio_cache_key, {})
+                        cached_audio = audio_cache.get(idx)
                         if not cached_audio:
+                            resp_lang = message.get("detected_language") or chat_lang
                             with st.spinner("Synthesizing voice audio..."):
-                                cached_audio = tts_svc.synthesize(
-                                    message["content"],
-                                    language_name=st.session_state.get('language', 'English')
-                                )
-                                if 'audio_cache' not in st.session_state:
-                                    st.session_state['audio_cache'] = {}
-                                st.session_state['audio_cache'][idx] = cached_audio
+                                cached_audio = tts_svc.synthesize(message["content"], language_name=resp_lang)
+                                audio_cache[idx] = cached_audio
 
                         if cached_audio:
                             st.audio(cached_audio, format="audio/mp3", autoplay=True)
                         else:
                             st.warning("⚠️ Audio playback could not be generated for this response.")
 
-        # Voice Input Control (Microphone Section)
-        st.markdown("<div style='margin-top: 25px;'></div>", unsafe_allow_html=True)
-        with st.container():
-            st.markdown(f"#### 🎙️ Voice Input ({st.session_state.get('language', 'English')})")
-            st.caption("Speak your question or symptoms in your preferred language. Audio is recognized and fed into the AI assistant.")
-            
-            voice_audio = st.audio_input("Record voice query", key="assistant_voice_mic")
-            
-            if voice_audio is not None:
-                if not st.session_state.get('voice_chat_processed', False):
-                    with st.spinner(f"🎙️ Listening & Transcribing speech in {st.session_state.get('language', 'English')}..."):
-                        rec_result = voice_svc.transcribe_audio_data(
-                            voice_audio,
-                            language_name=st.session_state.get('language', 'English')
-                        )
-                    
-                    if rec_result["status"] == "success":
-                        recognized_text = rec_result["text"]
-                        st.success(f"✅ Speech recognized: \"{recognized_text}\"")
-                        st.session_state['voice_chat_processed'] = True
-                        execute_user_query(recognized_text)
-                        st.rerun()
-                    elif rec_result["status"] == "not_understood":
-                        st.warning("❓ Speech not understood. Please speak clearly and record again.")
-                    else:
-                        st.error(f"❌ Microphone/Speech error: {rec_result['message']}")
-            else:
-                st.session_state['voice_chat_processed'] = False
-
-        # Text input (keeps normal typed input fully functional)
-        if prompt := st.chat_input("Ask a question about your health, nutrition, or pregnancy..."):
+        # Typed input (placed cleanly with voice input)
+        if prompt := st.chat_input("Ask naturally about pregnancy stages, symptoms, diet, checkups, medicines, or baby care..."):
             execute_user_query(prompt)
             st.rerun()
 
-        # Safety Disclaimer Footer
+        # Voice Input Control (Turn-based STT -> Conversational AI -> TTS playback)
+        st.markdown("<div style='margin-top: 16px;'></div>", unsafe_allow_html=True)
+        with st.container(border=True):
+            st.markdown(f"#### 🎙️ Voice Input ({chat_lang})")
+            st.caption("Record a voice question in English, Hindi, Telugu, Tamil, Kannada, or Marathi. Spoken answers can be played back with 🔊 Listen above.")
+            voice_audio = st.audio_input("Record voice query", key=f"assistant_voice_mic_{chat_scope}")
+
+            if voice_audio is not None:
+                try:
+                    v_bytes = voice_audio.getvalue() if hasattr(voice_audio, "getvalue") else voice_audio.read()
+                except Exception:
+                    v_bytes = b""
+                v_hash = hashlib.sha256(v_bytes).hexdigest() if v_bytes else None
+
+                if v_hash and v_hash != st.session_state.get(voice_hash_key):
+                    with st.spinner(f"🎙️ Transcribing speech in {chat_lang}..."):
+                        rec_result = voice_svc.transcribe_audio_data(voice_audio, language_name=chat_lang)
+                    if rec_result.get("status") == "success" and str(rec_result.get("text") or "").strip():
+                        recognized_text = rec_result["text"].strip()
+                        st.session_state[voice_hash_key] = v_hash
+                        execute_user_query(recognized_text)
+                        st.rerun()
+                    elif rec_result.get("status") == "not_understood":
+                        st.session_state[voice_hash_key] = v_hash
+                        st.warning("❓ Speech could not be understood clearly. Please try speaking again or type below.")
+                    else:
+                        st.session_state[voice_hash_key] = v_hash
+                        st.error(f"❌ Speech recognition error: {rec_result.get('message', 'Unknown audio error')}")
+
+        # Medical Safety Disclaimer Footer
         st.markdown("""
-        <div style="text-align: center; margin-top: 50px; padding: 10px; border-top: 1px solid #eee;">
-            <p style="color: #999; font-size: 0.8rem; margin: 0;"><i>This AI assistant provides general pregnancy guidance and does not replace professional medical advice. Always consult your ASHA worker or doctor for medical treatment.</i></p>
+        <div style="text-align: center; margin-top: 28px; padding: 10px; border-top: 1px solid #e2e8f0;">
+            <p style="color: #64748b; font-size: 0.82rem; margin: 0;">
+                <i>General educational information only — MAATRI AI is not a doctor and does not provide medical diagnoses or prescriptions. Always consult your obstetrician, doctor, ANM, or ASHA worker for clinical advice. For emergencies, call 108 / 102 immediately.</i>
+            </p>
         </div>
         """, unsafe_allow_html=True)
 
@@ -6769,7 +6508,7 @@ def asha_worker_dashboard():
                 if focus_bounds:
                     # Zoom tightly to single mother
                     st.info(f"📍 Map is currently focused on Mother ID: {focus_mother_id}")
-                    if st.button("Clear Focus", size="small"):
+                    if st.button("Clear Focus", type="secondary", width="content"):
                         st.session_state['map_focus_mother'] = None
                         st.rerun()
                     m.fit_bounds([focus_bounds[0], focus_bounds[0]], max_zoom=15)
@@ -7783,7 +7522,8 @@ def supervisor_dashboard():
         c2.metric("Pending Vaccinations", vax_cov.get("Pending", 0), "⏳ Scheduled")
         c3.metric("Overdue Vaccinations", vax_cov.get("Overdue", 0), "- Action Required")
         
-        st.markdown("<br>#### Upcoming Inoculations (Next 7 Days)", unsafe_allow_html=True)
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown("#### Upcoming Inoculations (Next 7 Days)")
         try:
             upcoming = dvh.get_upcoming_vaccinations(days=7)
             if upcoming:
@@ -8471,16 +8211,11 @@ def generate_doctor_advice(problem_text: str, symptoms: list, doctor_name: str, 
 
 
 def community_care_dashboard():
-    """Render the Community Care & Village Health Support Portal (Preserving Maternal & Extending with Simple General Health Screening, Voice Assistant & Talk to a Doctor)."""
-    import database_village_health as dvh
+    """Render the Community Care & Village Health Support Portal."""
     import database as db
-    import json
-    import pandas as pd
-    from geopy.distance import geodesic
-    from connectivity import is_online
-    from tts_service import TTSService
+    import database_village_health as dvh
     
-    village = st.session_state.get('community_village', 'Hyderabad (Old City)')
+    village = st.session_state.get('community_village', 'Rampur')
     member = st.session_state.get('community_member', 'Community Member')
     
     # Village coordinates catalog for proximity calculations
@@ -8501,13 +8236,6 @@ def community_care_dashboard():
         "Rampur": (17.3850, 78.4867)
     }
     v_lat, v_lon = village_coords.get(village, (17.3850, 78.4867))
-    
-def community_care_dashboard():
-    """Render the Community Care & Village Health Support Portal."""
-    import database_village_health as dvh
-    
-    village = st.session_state.get('community_village', 'Rampur')
-    member = st.session_state.get('community_member', 'Community Member')
     
     with st.sidebar:
         # Top back navigation buttons
@@ -8636,17 +8364,10 @@ def community_care_dashboard():
                     👨‍👩‍👧 COMMUNITY CARE NETWORK
                 </span>
                 <h1 style="margin: 6px 0 2px 0; font-size: 1.9rem; color: #064e3b; font-family: 'Outfit', sans-serif; font-weight: 800;">
-
                     {village} Community Health & Support
                 </h1>
                 <p style="margin: 0; color: #047857; font-size: 0.92rem; font-weight: 500;">
                     Free government healthcare benefits, doctor consultation, voice health assistance, health screening, and emergency transport.
-
-                    {village} Maternal & Child Community Care
-                </h1>
-                <p style="margin: 0; color: #047857; font-size: 0.92rem; font-weight: 500;">
-                    Free government maternal benefits, immunization camps, Anganwadi food distribution, and emergency transport.
-
                 </p>
             </div>
             <div>
@@ -8770,22 +8491,24 @@ def community_care_dashboard():
         st.markdown("### 📊 Community Health Screening Records")
         stats = db.get_community_screening_stats()
         sc1, sc2, sc3, sc4 = st.columns(4)
-        sc1.metric("Total Screenings", stats["total"])
-        sc2.metric("🟢 Normal / Looks Okay", stats["normal"])
-        sc3.metric("🟡 Doctor Review Recommended", stats["medium_risk"])
-        sc4.metric("🔴 Urgent Attention", stats["high_risk"])
+        sc1.metric("Total Screenings", stats.get("total", stats.get("people_screened", 0)))
+        sc2.metric("🟢 Normal / Looks Okay", stats.get("normal", stats.get("low_risk", 0)))
+        sc3.metric("🟡 Doctor Review Recommended", stats.get("medium_risk", stats.get("needs_review", 0)))
+        sc4.metric("🔴 Urgent Attention", stats.get("high_risk", stats.get("urgent_cases", 0)))
 
         screenings = db.get_community_screenings(limit=10)
         if screenings:
             table_data = []
             for s in screenings:
+                overall_risk = s.get("overall_risk", "Low Risk")
+                default_badge = "🔴 Urgent" if "Urgent" in str(overall_risk) else ("🟡 Review" if "Review" in str(overall_risk) else "🟢 Normal")
                 table_data.append({
-                    "Patient": s["patient_name"],
-                    "Age/Gen": f"{s['age']} / {s['gender']}",
-                    "Village": s["village"],
-                    "Status": s["status_badge"],
-                    "Risk": s["overall_risk"],
-                    "Date": s["timestamp"]
+                    "Patient": s.get("patient_name", "Anonymous"),
+                    "Age/Gen": f"{s.get('age', 'N/A')} / {s.get('gender', 'N/A')}",
+                    "Village": s.get("village", "Unknown"),
+                    "Status": s.get("status_badge", default_badge),
+                    "Risk": overall_risk,
+                    "Date": s.get("timestamp", "")
                 })
             st.dataframe(pd.DataFrame(table_data), use_container_width=True, hide_index=True)
         else:
@@ -9776,22 +9499,31 @@ def community_care_dashboard():
                     p_vill = st.session_state["comm_screen_patient"].get("village", village)
                     
                     try:
-                        record_id = db.save_community_screening(
-                            patient_name=p_name,
-                            age=p_age,
-                            gender=p_gen,
-                            village=p_vill,
-                            screening_type=", ".join(st.session_state["comm_screen_areas"]),
-                            symptoms=", ".join(st.session_state["comm_screen_symptoms"]),
-                            vitals=measurements_dict,
-                            status_badge=eval_res["status_badge"],
-                            findings="; ".join(eval_res["findings"]),
-                            action=eval_res["action"],
-                            overall_risk=eval_res["overall_risk"]
-                        )
+                        screening_record = {
+                            "patient_name": p_name,
+                            "age": p_age,
+                            "gender": p_gen,
+                            "village": p_vill,
+                            "bp_systolic": measurements_dict.get("bp_systolic"),
+                            "bp_diastolic": measurements_dict.get("bp_diastolic"),
+                            "blood_glucose": measurements_dict.get("blood_glucose"),
+                            "temperature": measurements_dict.get("temperature"),
+                            "pulse": measurements_dict.get("pulse"),
+                            "spo2": measurements_dict.get("spo2"),
+                            "screened_conditions": st.session_state["comm_screen_areas"],
+                            "symptoms": st.session_state["comm_screen_symptoms"],
+                            "overall_risk": eval_res["overall_risk"],
+                            "condition_results": {"summary": eval_res["findings"], "status_badge": eval_res["status_badge"]},
+                            "recommended_action": eval_res["action"],
+                            "sync_status": "Synced" if is_online() else "Pending Sync",
+                            "followup_status": "Pending"
+                        }
+                        record_id = db.save_community_screening(screening_record)
+                        if not is_online():
+                            db.save_offline_record(p_name, "community_screening", json.dumps(screening_record))
                         st.session_state["comm_screen_record_id"] = record_id
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print(f"Community screening save error: {e}")
                         
                     st.session_state["comm_screen_step"] = 4
                     st.rerun()
@@ -9931,7 +9663,7 @@ def community_care_dashboard():
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
-            
+
             # Action Buttons: Talk to Doctor, My Health & Follow-up, Get Directions, Emergency
             st.markdown("##### Quick Actions (వెంటనే తీసుకోదగిన చర్యలు):")
             act_col1, act_col2, act_col3, act_col4 = st.columns(4)
@@ -10413,7 +10145,7 @@ def community_care_dashboard():
         st.markdown("### 💉 Upcoming Village Immunization Camps")
         st.markdown("Village Health Sanitation & Nutrition Day (VHSND) camps held every month.")
         try:
-            upcoming = dvh.get_upcoming_vaccinations(days=14)
+            upcoming = dvh.get_upcoming_immunization_camps(days=14)
             if upcoming:
                 st.table(pd.DataFrame(upcoming))
             else:
@@ -10612,4 +10344,4 @@ def main():
 
 if __name__ == "__main__":
     main()
-    
+

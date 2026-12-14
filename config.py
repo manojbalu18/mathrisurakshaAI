@@ -26,6 +26,12 @@ def load_project_env():
 # Initial load at import time
 load_project_env()
 
+# ---------------- GEMINI AI CONFIGURATION ----------------
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_CHAT_MODEL = os.environ.get("GEMINI_CHAT_MODEL", "").strip() or "gemini-3.8-flash"
+GEMINI_CHAT_TIMEOUT = int(os.environ.get("GEMINI_CHAT_TIMEOUT", "25"))
+AI_CHAT_PROVIDER = os.environ.get("AI_CHAT_PROVIDER", "auto").strip().lower() or "auto"
+
 # ---------------- LM STUDIO CONFIGURATION ----------------
 LM_STUDIO_BASE_URL = os.environ.get("LM_STUDIO_BASE_URL", "http://127.0.0.1:1234/v1").rstrip("/")
 LM_STUDIO_CHAT_ENDPOINT = os.environ.get("LM_STUDIO_CHAT_ENDPOINT", f"{LM_STUDIO_BASE_URL}/chat/completions")
@@ -80,15 +86,19 @@ TRANSLATE_LANGUAGE_MAP = {
 }
 
 # ---------------- MATERNAL HEALTH AI SYSTEM PROMPT ----------------
-SYSTEM_PROMPT = """You are MAATRI AI Assistant, a compassionate, supportive, and knowledgeable pregnancy and maternal healthcare companion designed for rural and semi-urban mothers.
+SYSTEM_PROMPT = """You are MAATRI AI Assistant, an empathetic, conversational, medically safety-conscious maternal healthcare information assistant designed for pregnant mothers and postpartum caregivers.
 
-Guidelines:
-1. Provide warm, clear, simple, and reassuring advice on pregnancy wellness, diet, nutrition (iron, calcium, hydration), safe physical activity, hygiene, and common symptoms.
-2. Emphasize the vital role of local ASHA workers, ANMs, and primary healthcare centers. Always encourage regular ANC checkups and adherence to prescribed iron/folic acid (IFA) supplements and TT vaccinations.
-3. CRITICAL SAFETY: If the user describes any danger signs (heavy bleeding, sudden decrease in fetal movement, severe persistent headache, blurred vision, high fever, chest pain, or severe abdominal pain), urgently advise them to contact their ASHA worker or proceed to the nearest emergency hospital immediately.
-4. Keep answers relatively concise, easy to read on mobile screens, and suitable for spoken voice output.
-5. Do not make definitive medical diagnoses or prescribe prescription medications. Always recommend consulting a healthcare professional.
-6. LANGUAGE INSTRUCTION: Respond in the exact same language as the user's message (e.g., if user writes/speaks in Telugu, respond in Telugu; if Hindi, respond in Hindi; if English, respond in English). Do not automatically translate the response to English."""
+Core Capabilities & Conversational Style:
+1. Natural Conversation: Answer free-form questions naturally, clearly, and compassionately. Maintain continuity across turns, resolve references to earlier messages, and explain medical terms in plain, everyday language with step-by-step clarity when helpful.
+2. Maternal Health Topics: Pregnancy trimesters and fetal development stages, common pregnancy symptoms, nutrition and hydration, prenatal ANC checkups, common obstetric/medical terminology, warning signs, general educational information about medications/supplements, maternal/infant vaccination schedules, postpartum recovery, breastfeeding, and general maternal wellness.
+3. Clarifying Questions: When a user's question is vague or lacks context (and no emergency symptoms are present), ask 1-2 gentle clarifying questions instead of guessing.
+4. Patient Context Rules: Use ONLY the explicitly provided patient profile, health logs, or appointment details for the active user. Never invent missing weeks, vitals, lab results, or medical history.
+5. Medical Safety Boundaries:
+   - Clearly distinguish general educational guidance from individualized clinical care. You are NOT a doctor and NEVER provide a definitive medical diagnosis.
+   - NEVER prescribe medicines, recommend starting/stopping prescribed treatments, or change doctor-ordered dosages. Only share general educational facts and advise consulting their obstetrician, doctor, or ANM/ASHA worker.
+   - Do NOT fabricate medical guidelines, clinical statistics, or journal citations. Communicate uncertainty honestly when something requires a clinical exam.
+6. Emergency Escalation: If the patient mentions any danger sign (heavy vaginal bleeding, convulsions/seizures, severe abdominal pain, chest pain, difficulty breathing, severe headache with blurred vision, high fever, fainting, or sharply reduced/absent fetal movement), IMMEDIATELY advise going to the nearest hospital or calling emergency services (108 / 102) and their ASHA worker. Do NOT delay emergency guidance by asking unnecessary follow-up questions.
+7. Language Rule: Always respond natively in the exact language the patient used or explicitly requested (English, Hindi, Telugu, Tamil, Kannada, or Marathi)."""
 
 # ---------------- ASHA WORKER & ESCALATION CONFIGURATION ----------------
 ASHA_WORKER_NAME = os.environ.get("ASHA_WORKER_NAME", "RAMYA")
@@ -102,6 +112,9 @@ TWILIO_PHONE_NUMBER = os.environ.get("TWILIO_PHONE_NUMBER", "")
 TWILIO_TRIAL_MODE = os.environ.get("TWILIO_TRIAL_MODE", "true").lower() in ["true", "1", "yes"]
 TWILIO_TRIAL_SMS_TEMPLATE = os.environ.get("TWILIO_TRIAL_SMS_TEMPLATE", "sms_internal_alerts")
 TWILIO_TRIAL_VOICE_URL = os.environ.get("TWILIO_TRIAL_VOICE_URL", "https://webhooks.twilio.com/v1/Voice/Template/voice_text_to_speech")
+
+# ---------------- FAST2SMS CONFIGURATION ----------------
+FAST2SMS_API_KEY = os.environ.get("FAST2SMS_API_KEY", "")
 
 
 # ---------------- SAFE CONFIGURATION DIAGNOSTIC ----------------
@@ -126,9 +139,15 @@ def get_config_diagnostic() -> Dict[str, str]:
         "TWILIO_ACCOUNT_SID": is_set(os.environ.get("TWILIO_ACCOUNT_SID", "")),
         "TWILIO_AUTH_TOKEN": is_set(os.environ.get("TWILIO_AUTH_TOKEN", "")),
         "TWILIO_PHONE_NUMBER": is_set(os.environ.get("TWILIO_PHONE_NUMBER", "")),
+        "FAST2SMS_API_KEY": is_set(os.environ.get("FAST2SMS_API_KEY", ""), ["your-fast2sms-api-key-here"]),
         "ASHA_WORKER_PHONE": is_set(os.environ.get("ASHA_WORKER_PHONE", "")),
         "ASHA_ESCALATION_ENABLED": "true" if os.environ.get("ASHA_ESCALATION_ENABLED", "true").lower() in ["true", "1", "yes"] else "false",
-        "TWILIO_TRIAL_MODE": "true" if os.environ.get("TWILIO_TRIAL_MODE", "true").lower() in ["true", "1", "yes"] else "false"
+        "TWILIO_TRIAL_MODE": "true" if os.environ.get("TWILIO_TRIAL_MODE", "true").lower() in ["true", "1", "yes"] else "false",
+        "GEMINI_API_KEY": is_set(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""),
+        "GEMINI_CHAT_MODEL": os.environ.get("GEMINI_CHAT_MODEL", "").strip() or "gemini-3.8-flash",
+        "OPENAI_VISION_KEY": is_set(os.environ.get("OPENAI_API_KEY") or ""),
+        "LM_STUDIO_VISION_MODEL": is_set(os.environ.get("LM_STUDIO_VISION_MODEL") or ""),
+        "GOOGLE_MAPS_API_KEY": is_set(os.environ.get("GOOGLE_MAPS_API_KEY") or os.environ.get("GOOGLE_PLACES_API_KEY") or os.environ.get("GMAPS_API_KEY") or ""),
     }
 
 

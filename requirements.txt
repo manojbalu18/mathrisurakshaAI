@@ -11,3 +11,7 @@ SpeechRecognition
 mtranslate
 gTTS
 twilio
+rapidocr-onnxruntime
+pymupdf
+Pillow
+numpy

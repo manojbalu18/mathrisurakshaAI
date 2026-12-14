@@ -51,13 +51,55 @@ NEGATION_WORDS = [
     "नहीं", "ना", "बिना"
 ]
 
+# Offline multilingual keyword mapping so clinical extraction works without external network calls
+MULTILINGUAL_SYMPTOM_MAP = {
+    # Telugu emergency & clinical terms
+    "విపరీతమైన రక్తస్రావం": "heavy bleeding",
+    "రక్తస్రావం": "bleeding",
+    "రక్తం": "bleeding",
+    "ఛాతీ నొప్పి": "chest pain",
+    "గుండె నొప్పి": "chest pain",
+    "గుండెపోటు": "heart attack",
+    "శ్వాస తీసుకోవడం కష్టం": "difficulty breathing",
+    "ఊపిరి ఆడటం లేదు": "cannot breathe",
+    "మూర్ఛ": "seizure",
+    "కదలిక లేదు": "no fetal movement",
+    "కదలికలు తగ్గాయి": "reduced fetal movement",
+    "తీవ్రమైన తలనొప్పి": "severe headache",
+    "మసకబారిన దృష్టి": "blurred vision",
+    "అధిక జ్వరం": "high fever",
+    "తీవ్రమైన కడుపు నొప్పి": "severe abdominal pain",
+    "తలనొప్పి": "headache",
+    "కళ్ళు తిరగడం": "dizziness",
+    "వాపు": "swelling",
+    "వాంతులు": "vomiting",
+    "జ్వరం": "fever",
+    "కడుపు నొప్పి": "abdominal pain",
+    "నీరసం": "fatigue",
+    # Hindi emergency & clinical terms
+    "भारी रक्तस्राव": "heavy bleeding",
+    "रक्तस्राव": "bleeding",
+    "खून बहना": "bleeding",
+    "खून": "bleeding",
+    "सीने में दर्द": "chest pain",
+    "दिल का दौरा": "heart attack",
+    "सांस लेने में तकलीफ": "difficulty breathing",
+    "चक्कर": "dizziness",
+    "सिरदर्द": "headache",
+    "तेज बुखार": "high fever",
+    "बुखार": "fever",
+    "उल्टी": "vomiting",
+    "सूजन": "swelling",
+    "पेट दर्द": "abdominal pain",
+}
+
 
 def normalize_text(text: str) -> str:
-    """Normalize input text: lowercased, punctuation-stripped, and whitespace trimmed."""
+    """Normalize input text: lowercased, ASCII/Unicode punctuation-stripped (preserving Indic vowel signs), and whitespace trimmed."""
     if not text:
         return ""
     text = text.lower()
-    text = re.sub(r'[^\w\s]', ' ', text)
+    text = re.sub(r'[.,!?;:"\'`~@#$%^&*()\[\]{}<>/\\|+=_\-।॥]+', ' ', text)
     return ' '.join(text.split())
 
 
@@ -98,8 +140,14 @@ def extract_symptoms(text: str) -> List[str]:
     raw_text = text.strip()
     norm_text = normalize_text(raw_text)
 
-    # Multilingual translation for non-ASCII scripts (Telugu, Hindi, Tamil, etc.)
+    # Multilingual offline mapping + translation fallback for non-ASCII scripts
     has_non_ascii = any(ord(char) > 127 for char in raw_text)
+    mapped_phrases = []
+    if has_non_ascii:
+        for native_phrase, eng_symptom in sorted(MULTILINGUAL_SYMPTOM_MAP.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if native_phrase in norm_text and not is_symptom_negated(norm_text, native_phrase):
+                mapped_phrases.append(eng_symptom)
+
     translated_text = ""
     if has_non_ascii and translate:
         try:
@@ -108,7 +156,7 @@ def extract_symptoms(text: str) -> List[str]:
         except Exception:
             pass
 
-    combined_text = f"{norm_text} {translated_text}".strip()
+    combined_text = f"{norm_text} {' '.join(mapped_phrases)} {translated_text}".strip()
 
     found_symptoms = []
 

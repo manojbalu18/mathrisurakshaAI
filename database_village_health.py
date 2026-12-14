@@ -254,10 +254,10 @@ def generate_asha_daily_tasks():
     # 2. Vaccinations Today
     vax = get_upcoming_vaccinations(days=1)
     for v in vax:
-        if v["Time"] in ["Today", "Tomorrow"]:
+        if v.get("Time") in ["Today", "Tomorrow"]:
             tasks.append({
                 "type": "vax_today",
-                "args": (v['Mother ID'], v['Vaccine'], v['Time'])
+                "args": (v.get('Mother ID', ''), v.get('Vaccine', ''), v.get('Time', ''))
             })
             
     # 3. Third Trimester / Moderate Risk Visits
@@ -567,3 +567,47 @@ def get_all_patient_cases_for_supervisor():
             "Last Updated": row[14]
         })
     return case_list
+
+def get_village_workers(village: str = "Rampur"):
+    """Returns local village healthcare workers (ASHA, Anganwadi, ANM) for the specified village."""
+    v_name = village or "Village"
+    return [
+        {"name": f"Sunita Devi (ASHA)", "role": f"ASHA Worker ({v_name})", "phone": "98765-43210", "type": "ASHA"},
+        {"name": f"Rekha Sharma (AWW)", "role": f"Anganwadi Worker ({v_name})", "phone": "98765-43211", "type": "Anganwadi"},
+        {"name": f"Meena Kumari (ANM)", "role": f"Auxiliary Nurse Midwife (ANM)", "phone": "98765-43212", "type": "ANM"},
+        {"name": "24/7 Ambulance Dispatch", "role": "Emergency Transport Coordinator", "phone": "108 / 102", "type": "Ambulance"}
+    ]
+
+def get_village_chcs(village: str = "Rampur"):
+    """Returns nearest government healthcare centres (PHC/CHC/Hospital) for the village."""
+    v_name = village or "Local"
+    return [
+        {
+            "name": f"{v_name} Primary Health Centre (PHC)",
+            "type": "Primary Health Centre (PHC)",
+            "address": f"Main Road, {v_name}",
+            "distance_km": 2.4,
+            "phone": "040-23112345"
+        },
+        {
+            "name": "Kondapur Community Health Centre (CHC)",
+            "type": "Community Health Centre (CHC)",
+            "address": "Sector 3, Main Market Road, Kondapur",
+            "distance_km": 5.8,
+            "phone": "040-23119876"
+        },
+        {
+            "name": "District Area Government Hospital",
+            "type": "District Hospital",
+            "address": "Civil Hospital Road, Mandal HQ",
+            "distance_km": 11.2,
+            "phone": "108 / 102"
+        }
+    ]
+
+def get_upcoming_immunization_camps(days: int = 14):
+    """Returns upcoming village immunization camp sessions."""
+    return [
+        {"Camp Date": "Every Wednesday", "Location": "Anganwadi Center", "Timing": "9:00 AM - 1:00 PM", "Services": "Routine Immunization (TT, DPT, Polio, BCG, Hepatitis B)"},
+        {"Camp Date": "1st & 3rd Friday", "Location": "Sub-Centre / PHC", "Timing": "10:00 AM - 2:00 PM", "Services": "Antenatal Checkups, Iron Supplements & High-Risk Screening"}
+    ]

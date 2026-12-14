@@ -1,3 +1,4 @@
+import os
 import sqlite3
 
 _db_initialized = False
@@ -247,6 +248,7 @@ def init_db():
     except sqlite3.OperationalError:
         pass
 
+    ensure_prescription_schema(conn)
     conn.commit()
     conn.close()
     _db_initialized = True
@@ -1453,3 +1455,301 @@ def seed_community_consultations_demo_data():
 
     for item in demo_consultations:
         save_community_consultation(item)
+
+
+# ==============================================================================
+# PATIENT PRESCRIPTION & DYNAMIC REMINDER PERSISTENCE
+# ==============================================================================
+
+def _open_prescription_conn(db_path=None):
+    """Open SQLite connection for prescription operations (supports isolated test DB)."""
+    if db_path:
+        conn = sqlite3.connect(db_path, timeout=30.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        except sqlite3.Error:
+            pass
+        return conn
+    return get_connection()
+
+
+def ensure_prescription_schema(conn):
+    """Create patient-scoped prescription and dynamic reminder tables and indices."""
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS patient_prescriptions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            patient_id TEXT NOT NULL,
+            file_hash TEXT NOT NULL,
+            file_name TEXT,
+            file_type TEXT,
+            doctor_name TEXT,
+            prescribed_date TEXT,
+            raw_ocr_text TEXT,
+            extraction_method TEXT,
+            verified INTEGER DEFAULT 1,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(patient_id, file_hash)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS prescription_reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            prescription_id INTEGER NOT NULL,
+            patient_id TEXT NOT NULL,
+            medicine_name TEXT NOT NULL,
+            dosage TEXT,
+            frequency TEXT,
+            duration TEXT,
+            timing_instructions TEXT,
+            special_instructions TEXT DEFAULT '',
+            start_date TEXT,
+            end_date TEXT,
+            status TEXT DEFAULT 'Not Taken',
+            snoozed_until TEXT,
+            last_taken_at TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (prescription_id) REFERENCES patient_prescriptions(id)
+        )
+    """)
+    try:
+        c.execute("CREATE INDEX IF NOT EXISTS idx_pat_rx_pid ON patient_prescriptions(patient_id, file_hash);")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_rx_rem_pid ON prescription_reminders(patient_id, prescription_id);")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE prescription_reminders ADD COLUMN special_instructions TEXT DEFAULT '';")
+    except sqlite3.OperationalError:
+        pass
+
+
+def check_prescription_exists(patient_id, file_hash, db_path=None):
+    """Return existing prescription summary if patient_id already uploaded file_hash, else None."""
+    pid = str(patient_id or "").strip()
+    fhash = str(file_hash or "").strip()
+    if not pid or not fhash:
+        return None
+    conn = _open_prescription_conn(db_path)
+    try:
+        ensure_prescription_schema(conn)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """
+            SELECT id, file_name, doctor_name, prescribed_date, created_at
+            FROM patient_prescriptions
+            WHERE patient_id = ? AND file_hash = ?
+            LIMIT 1
+            """,
+            (pid, fhash),
+        ).fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def save_verified_prescription(
+    patient_id,
+    file_hash,
+    file_name,
+    file_type,
+    doctor_name,
+    prescribed_date,
+    raw_ocr_text,
+    extraction_method,
+    medicines,
+    db_path=None,
+):
+    """Persist a user-verified prescription and generate patient-scoped medicine reminders."""
+    pid = str(patient_id or "").strip()
+    fhash = str(file_hash or "").strip()
+    if not pid:
+        raise ValueError("patient_id is required to save a prescription.")
+    if not fhash:
+        raise ValueError("file_hash is required to prevent duplicate uploads.")
+
+    valid_meds = [m for m in (medicines or []) if str(m.get("medicine_name", "")).strip()]
+    if not valid_meds:
+        raise ValueError("At least one verified medicine with a name is required.")
+
+    conn = _open_prescription_conn(db_path)
+    try:
+        ensure_prescription_schema(conn)
+        conn.row_factory = sqlite3.Row
+        existing = conn.execute(
+            """
+            SELECT id, file_name, doctor_name, prescribed_date, created_at
+            FROM patient_prescriptions
+            WHERE patient_id = ? AND file_hash = ?
+            LIMIT 1
+            """,
+            (pid, fhash),
+        ).fetchone()
+        if existing:
+            return {
+                "status": "duplicate",
+                "prescription_id": existing["id"],
+                "existing": dict(existing),
+                "reminders_created": 0,
+                "reminder_ids": [],
+            }
+
+        c = conn.cursor()
+        c.execute(
+            """
+            INSERT INTO patient_prescriptions (
+                patient_id, file_hash, file_name, file_type,
+                doctor_name, prescribed_date, raw_ocr_text, extraction_method, verified
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+            """,
+            (
+                pid,
+                fhash,
+                str(file_name or ""),
+                str(file_type or ""),
+                str(doctor_name or "").strip(),
+                str(prescribed_date or "").strip(),
+                str(raw_ocr_text or ""),
+                str(extraction_method or ""),
+            ),
+        )
+        rx_id = c.lastrowid
+
+        reminder_ids = []
+        for med in valid_meds:
+            c.execute(
+                """
+                INSERT INTO prescription_reminders (
+                    prescription_id, patient_id, medicine_name, dosage,
+                    frequency, duration, timing_instructions, special_instructions,
+                    start_date, end_date, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Not Taken')
+                """,
+                (
+                    rx_id,
+                    pid,
+                    str(med.get("medicine_name", "")).strip(),
+                    str(med.get("dosage", "")).strip(),
+                    str(med.get("frequency", "")).strip(),
+                    str(med.get("duration", "")).strip(),
+                    str(med.get("timing_instructions", "")).strip(),
+                    str(med.get("special_instructions", "")).strip(),
+                    str(med.get("start_date", "")).strip(),
+                    str(med.get("end_date", "")).strip(),
+                ),
+            )
+            reminder_ids.append(c.lastrowid)
+
+        conn.commit()
+        return {
+            "status": "saved",
+            "prescription_id": rx_id,
+            "reminders_created": len(reminder_ids),
+            "reminder_ids": reminder_ids,
+        }
+    finally:
+        conn.close()
+
+
+def get_patient_prescriptions_list(patient_id, db_path=None):
+    """Return uploaded prescriptions strictly for the authenticated patient_id."""
+    pid = str(patient_id or "").strip()
+    if not pid:
+        return []
+    conn = _open_prescription_conn(db_path)
+    try:
+        ensure_prescription_schema(conn)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT id, patient_id, file_hash, file_name, file_type,
+                   doctor_name, prescribed_date, extraction_method, verified, created_at
+            FROM patient_prescriptions
+            WHERE patient_id = ?
+            ORDER BY id DESC
+            """,
+            (pid,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_patient_prescription_reminders(patient_id, db_path=None):
+    """Return dynamic medicine reminders strictly for the authenticated patient_id."""
+    pid = str(patient_id or "").strip()
+    if not pid:
+        return []
+    conn = _open_prescription_conn(db_path)
+    try:
+        ensure_prescription_schema(conn)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT r.id, r.prescription_id, r.patient_id, r.medicine_name, r.dosage,
+                   r.frequency, r.duration, r.timing_instructions,
+                   COALESCE(r.special_instructions, '') AS special_instructions,
+                   r.start_date, r.end_date,
+                   r.status, r.snoozed_until, r.last_taken_at, r.created_at, r.updated_at,
+                   p.doctor_name, p.prescribed_date, p.file_name
+            FROM prescription_reminders r
+            INNER JOIN patient_prescriptions p ON r.prescription_id = p.id
+            WHERE r.patient_id = ? AND p.patient_id = ?
+            ORDER BY p.id DESC, r.id ASC
+            """,
+            (pid, pid),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def update_prescription_reminder_status(reminder_id, patient_id, status, snoozed_until=None, db_path=None):
+    """Update reminder status ('Taken', 'Not Taken', 'Remind Later') scoped to patient_id."""
+    from datetime import datetime as _dt
+
+    pid = str(patient_id or "").strip()
+    if not pid or reminder_id is None:
+        return False
+    allowed = {"Taken", "Not Taken", "Remind Later"}
+    clean_status = status if status in allowed else "Not Taken"
+    now_str = _dt.now().strftime("%Y-%m-%d %H:%M:%S")
+    last_taken = now_str if clean_status == "Taken" else None
+
+    conn = _open_prescription_conn(db_path)
+    try:
+        ensure_prescription_schema(conn)
+        c = conn.cursor()
+        if clean_status == "Taken":
+            c.execute(
+                """
+                UPDATE prescription_reminders
+                SET status = ?, snoozed_until = NULL, last_taken_at = ?, updated_at = ?
+                WHERE id = ? AND patient_id = ?
+                """,
+                (clean_status, last_taken, now_str, int(reminder_id), pid),
+            )
+        elif clean_status == "Remind Later":
+            c.execute(
+                """
+                UPDATE prescription_reminders
+                SET status = ?, snoozed_until = ?, updated_at = ?
+                WHERE id = ? AND patient_id = ?
+                """,
+                (clean_status, str(snoozed_until or ""), now_str, int(reminder_id), pid),
+            )
+        else:
+            c.execute(
+                """
+                UPDATE prescription_reminders
+                SET status = ?, snoozed_until = NULL, updated_at = ?
+                WHERE id = ? AND patient_id = ?
+                """,
+                (clean_status, now_str, int(reminder_id), pid),
+            )
+        conn.commit()
+        return c.rowcount > 0
+    finally:
+        conn.close()
+

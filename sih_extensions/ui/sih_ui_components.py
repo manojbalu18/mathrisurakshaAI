@@ -3,6 +3,8 @@ import pandas as pd
 import json
 import datetime
 import math
+import html
+import textwrap
 
 from ..facility_directory import FacilityDirectory, haversine_distance
 from ..appointment_service import AppointmentService
@@ -757,31 +759,31 @@ def render_appointments(role: str = "Mother"):
                 status_class = f"appt-status-{appt['status'].lower()}"
                 
                 with st.container():
-                    st.markdown(f"""
+                    st.html(textwrap.dedent(f"""
                         <div class="appt-card">
                             <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 6px;">
                                 <div>
                                     <span style="font-size: 0.78rem; font-weight: 700; color: #64748b; text-transform: uppercase;">Appointment ID:</span>
-                                    <code style="font-weight: 700; font-size: 0.88rem; color: #0f172a;">{appt['appointment_id']}</code>
+                                    <code style="font-weight: 700; font-size: 0.88rem; color: #0f172a;">{html.escape(str(appt['appointment_id']))}</code>
                                 </div>
                                 <span class="appt-status-badge {status_class}">
-                                    ● {appt['status']}
+                                    ● {html.escape(str(appt['status']))}
                                 </span>
                             </div>
                             <div style="font-size: 1.05rem; font-weight: 700; color: #0f172a; margin-bottom: 4px;">
-                                {appt['doctor_name']}
+                                {html.escape(str(appt['doctor_name']))}
                             </div>
                             <div style="font-size: 0.86rem; color: #0284c7; font-weight: 600; margin-bottom: 6px;">
-                                🏥 {appt['facility_name']} ({appt['consultation_type']})
+                                🏥 {html.escape(str(appt['facility_name']))} ({html.escape(str(appt['consultation_type']))})
                             </div>
                             <div style="font-size: 0.84rem; color: #475569; margin-bottom: 6px;">
-                                📅 <b>Date & Slot:</b> {appt['appointment_time']} ({appt['time_slot']}) &nbsp;|&nbsp; <b>Stage:</b> Week {appt.get('pregnancy_week', week) or week}
+                                📅 <b>Date & Slot:</b> {html.escape(str(appt['appointment_time']))} ({html.escape(str(appt['time_slot']))}) &nbsp;|&nbsp; <b>Stage:</b> Week {appt.get('pregnancy_week', week) or week}
                             </div>
                             <div style="font-size: 0.82rem; color: #64748b; line-height: 1.4;">
-                                🩺 <b>Reason:</b> {appt['reason']}
+                                🩺 <b>Reason:</b> {html.escape(str(appt['reason'])).replace(chr(10), '<br>')}
                             </div>
                         </div>
-                    """, unsafe_allow_html=True)
+                    """).strip())
 
                     # Action buttons for Reschedule / Cancel
                     act_col1, act_col2 = st.columns(2)
@@ -832,28 +834,28 @@ def render_appointments(role: str = "Mother"):
         else:
             for appt in past_appts:
                 status_class = f"appt-status-{appt['status'].lower()}"
-                st.markdown(f"""
+                st.html(textwrap.dedent(f"""
                     <div class="appt-card" style="opacity: 0.9;">
                         <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 6px;">
                             <div>
                                 <span style="font-size: 0.78rem; font-weight: 700; color: #64748b; text-transform: uppercase;">ID:</span>
-                                <code style="font-weight: 700; font-size: 0.86rem; color: #334155;">{appt['appointment_id']}</code>
+                                <code style="font-weight: 700; font-size: 0.86rem; color: #334155;">{html.escape(str(appt['appointment_id']))}</code>
                             </div>
                             <span class="appt-status-badge {status_class}">
-                                ● {appt['status']}
+                                ● {html.escape(str(appt['status']))}
                             </span>
                         </div>
                         <div style="font-size: 0.98rem; font-weight: 700; color: #334155; margin-bottom: 2px;">
-                            {appt['doctor_name']} &nbsp;|&nbsp; <span style="font-weight: 500; font-size: 0.85rem; color: #64748b;">{appt['facility_name']}</span>
+                            {html.escape(str(appt['doctor_name']))} &nbsp;|&nbsp; <span style="font-weight: 500; font-size: 0.85rem; color: #64748b;">{html.escape(str(appt['facility_name']))}</span>
                         </div>
                         <div style="font-size: 0.82rem; color: #64748b; margin-bottom: 4px;">
-                            📅 Date: {appt['appointment_time']} ({appt['time_slot']}) &nbsp;|&nbsp; Type: {appt['consultation_type']}
+                            📅 Date: {html.escape(str(appt['appointment_time']))} ({html.escape(str(appt['time_slot']))}) &nbsp;|&nbsp; Type: {html.escape(str(appt['consultation_type']))}
                         </div>
                         <div style="font-size: 0.82rem; color: #475569;">
-                            🩺 Reason: {appt['reason']}
+                            🩺 Reason: {html.escape(str(appt['reason'])).replace(chr(10), '<br>')}
                         </div>
                     </div>
-                """, unsafe_allow_html=True)
+                """).strip())
 
 
 def render_queue(role):
@@ -1202,33 +1204,33 @@ def render_availability(role: str = "Mother"):
                 d_status_class = f"diag-status-{d_status.lower()}"
                 
                 with st.container():
-                    st.markdown(f"""
+                    st.html(textwrap.dedent(f"""
                         <div class="med-card">
                             <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 6px;">
                                 <div>
                                     <span style="font-size: 0.78rem; font-weight: 700; color: #64748b; text-transform: uppercase;">Test ID:</span>
-                                    <code style="font-weight: 700; font-size: 0.86rem; color: #0f172a;">{diag['test_id']}</code>
+                                    <code style="font-weight: 700; font-size: 0.86rem; color: #0f172a;">{html.escape(str(diag['test_id']))}</code>
                                 </div>
                                 <span class="med-badge {d_status_class}">
-                                    ● {d_status}
+                                    ● {html.escape(str(d_status))}
                                 </span>
                             </div>
                             <div style="font-size: 1.1rem; font-weight: 700; color: #0f172a; margin-bottom: 4px;">
-                                {diag['test_name']}
+                                {html.escape(str(diag['test_name']))}
                             </div>
                             <div style="font-size: 0.86rem; color: #0284c7; font-weight: 600; margin-bottom: 6px;">
-                                🎯 <b>Clinical Reason:</b> {diag['reason']}
+                                🎯 <b>Clinical Reason:</b> {html.escape(str(diag['reason']))}
                             </div>
                             <div style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;">
-                                <span class="med-tag">📅 <b>Recommended Date:</b> {diag['recommended_date']}</span>
-                                <span class="med-tag">👨‍⚕️ <b>Requested by:</b> {diag['doctor_name']}</span>
-                                <span class="med-tag">🏥 <b>Designated Facility:</b> {diag['facility_name']}</span>
+                                <span class="med-tag">📅 <b>Recommended Date:</b> {html.escape(str(diag['recommended_date']))}</span>
+                                <span class="med-tag">👨‍⚕️ <b>Requested by:</b> {html.escape(str(diag['doctor_name']))}</span>
+                                <span class="med-tag">🏥 <b>Designated Facility:</b> {html.escape(str(diag['facility_name']))}</span>
                             </div>
                             <div style="background: #f8fafc; border-left: 3px solid #0d9488; padding: 6px 12px; font-size: 0.82rem; color: #334155; margin-bottom: 6px;">
-                                📋 <b>Status Details:</b> {diag['result_summary']}
+                                📋 <b>Status Details:</b> {html.escape(str(diag['result_summary'])).replace(chr(10), '<br>')}
                             </div>
                         </div>
-                    """, unsafe_allow_html=True)
+                    """).strip())
 
                     # Action row: Connect with Appointments & Upload Report
                     d_col1, d_col2 = st.columns(2)
@@ -1257,31 +1259,31 @@ def render_availability(role: str = "Mother"):
         else:
             for diag in completed_diagnostics:
                 with st.container():
-                    st.markdown(f"""
+                    st.html(textwrap.dedent(f"""
                         <div class="med-card" style="border-left: 4px solid #10b981;">
                             <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 4px;">
                                 <div>
                                     <span style="font-size: 0.78rem; font-weight: 700; color: #64748b; text-transform: uppercase;">Test ID:</span>
-                                    <code>{diag['test_id']}</code>
+                                    <code>{html.escape(str(diag['test_id']))}</code>
                                 </div>
                                 <span class="med-badge diag-status-completed">
-                                    ✅ Completed ({diag['completed_date']})
+                                    ✅ Completed ({html.escape(str(diag['completed_date']))})
                                 </span>
                             </div>
                             <div style="font-size: 1.05rem; font-weight: 700; color: #0f172a; margin-bottom: 4px;">
-                                {diag['test_name']}
+                                {html.escape(str(diag['test_name']))}
                             </div>
                             <div style="font-size: 0.84rem; color: #475569; margin-bottom: 6px;">
-                                🏥 <b>Facility:</b> {diag['facility_name']} &nbsp;|&nbsp; 👨‍⚕️ <b>Consultant:</b> {diag['doctor_name']}
+                                🏥 <b>Facility:</b> {html.escape(str(diag['facility_name']))} &nbsp;|&nbsp; 👨‍⚕️ <b>Consultant:</b> {html.escape(str(diag['doctor_name']))}
                             </div>
                             <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 10px 14px; font-size: 0.84rem; color: #065f46; margin-bottom: 8px;">
-                                📊 <b>Test Result Summary:</b><br>{diag['result_summary']}
+                                📊 <b>Test Result Summary:</b><br>{html.escape(str(diag['result_summary'])).replace(chr(10), '<br>')}
                             </div>
                             <div style="font-size: 0.8rem; color: #64748b;">
-                                📄 <b>Attached File:</b> <code>{diag['report_file_name'] or 'verified_clinical_report.pdf'}</code>
+                                📄 <b>Attached File:</b> <code>{html.escape(str(diag['report_file_name'] or 'verified_clinical_report.pdf'))}</code>
                             </div>
                         </div>
-                    """, unsafe_allow_html=True)
+                    """).strip())
 
         # Public Health Facility Diagnostic Services Directory
         st.markdown("<div style='height: 16px;'></div>", unsafe_allow_html=True)
